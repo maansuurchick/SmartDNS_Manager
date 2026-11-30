@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(smartdns_core VERSION 0.7.2 LANGUAGES C)
+project(smartdns_core VERSION 0.7.3 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -21,6 +21,11 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-certs.py
             ${CMAKE_CURRENT_SOURCE_DIR}/certs/roots.pem ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c
     DEPENDS certs/roots.pem ../scripts/embed-certs.py)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/update_key.c
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-certs.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../packaging/update-public.pem
+            ${CMAKE_CURRENT_BINARY_DIR}/update_key.c smartdns_update_public_key
+    DEPENDS ../packaging/update-public.pem ../scripts/embed-certs.py)
 pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2 libngtcp2_crypto_ossl)
 pkg_check_modules(JSON REQUIRED IMPORTED_TARGET json-c>=0.19)
 add_library(smartdns_telemetry src/telemetry.c)
@@ -38,7 +43,7 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
 target_sources(smartdns-core PRIVATE ../manager/src/util.c ../manager/src/rules.c
     ../manager/src/net.c ../manager/src/operations.c ../manager/src/api.c
     ../manager/src/routes.c ../manager/src/server.c ../manager/src/install.c ../manager/src/tasks.c ../manager/src/dns_restore.c
-    ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c)
+    ../manager/src/update.c ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c ${CMAKE_CURRENT_BINARY_DIR}/update_key.c)
 target_include_directories(smartdns-core PRIVATE ../manager/include)
 target_link_libraries(smartdns-core PRIVATE Threads::Threads)
 enable_testing()

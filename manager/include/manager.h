@@ -40,10 +40,12 @@ struct preview {
 };
 struct response {
   int status;
+  bool deferred;
   const char *type, *filename;
   struct buffer body;
   char mime[128], attachment[128];
 };
+void m_http_reply(int, const struct response *);
 J *m_get(J *, const char *);
 const char *m_str(J *, const char *);
 int64_t m_int(J *, const char *);
@@ -117,4 +119,7 @@ int m_run_task(struct manager *, const char *);
 int manager_main(int, char **);
 bool m_manager_stopping(void);
 int m_install_main(int, char **);
+int m_update_main(int, char **);
+void m_update_http(struct manager *, const char *, const char *, bool, int,
+                   const char *, size_t, size_t, struct response *);
 #endif

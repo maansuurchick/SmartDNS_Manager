@@ -81,10 +81,10 @@ int main(void) {
   transports=2;example_unavailable=true;assert(!verify_original_dns(&i));example_unavailable=false;
   assert(!verify_original_dns(&i));
   assert(!route_dns(&i,true));assert(registered && !https_on && !tls_on);
-  require_stopped=true;assert(!restore_original_dns(&i));
+  require_stopped=true;assert(!restore_original_dns(&i,true));
   assert(!alive && !registered && https_on && tls_on && stops==1 && starts==0);
   require_stopped=false;alive=true;assert(!route_dns(&i,true));
-  transports=0;require_stopped=true;assert(restore_original_dns(&i));
+  transports=0;require_stopped=true;assert(restore_original_dns(&i,true));
   assert(alive && registered && !https_on && !tls_on && starts==1);
   assert(m_get(i.owner,"original_dns"));
   assert(!route_dns(&i,false));
@@ -93,10 +93,10 @@ int main(void) {
   m_flag(i.owner,"registration_only",true);
   assert(!route_dns(&i,true));
   assert(registered && https_on && tls_on);
-  transports=2;
-  assert(!restore_original_dns(&i));
-  assert(!registered && !alive && https_on && tls_on);
+  unsigned before_removal=queries;
+  assert(!restore_original_dns(&i,false));
+  assert(!registered && !alive && https_on && tls_on && queries==before_removal);
   json_object_put(i.owner);
-  puts("Installer recovery: UDP/TCP separately, no empty-answer success, DoH/DoT restoration, service stopped before proof, failed recovery reactivates SmartDNS; no external operations");
+  puts("Installer recovery preserves DNS settings, verifies failed-install recovery and skips probes on uninstall.");
   return 0;
 }

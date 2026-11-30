@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
@@ -45,6 +47,41 @@ static int socket_send(int fd, const char *data, size_t n) {
   }
   return 0;
 }
+void m_http_reply(int fd, const struct response *response) {
+  struct buffer output = {0};
+  m_printf(&output,
+           "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: "
+           "%zu\r\nConnection: close\r\nX-Content-Type-Options: "
+           "nosniff\r\nCache-Control: no-store\r\n",
+           response->status, response->status == 200 ? "OK" :
+           response->status == 404 ? "Not Found" : "Bad Request",
+           response->type ? response->type : "application/octet-stream",
+           response->body.size);
+  if (response->filename)
+    m_printf(&output, "Content-Disposition: attachment; filename=%s\r\n",
+             response->filename);
+  m_buffer(&output, "\r\n", 2);
+  if (!socket_send(fd, output.data, output.size))
+    socket_send(fd, response->body.data, response->body.size);
+  free(output.data);
+}
+/* A router IP in the URL prevents a DNS-rebound site from authorizing removal. */
+static bool router_authority(int fd, const char *host, size_t size) {
+  struct sockaddr_storage address;
+  socklen_t len = sizeof(address);
+  char ip[INET6_ADDRSTRLEN + IF_NAMESIZE + 1], port[sizeof("65535")];
+  char authority[sizeof(ip) + sizeof(port) + 3];
+  if (!host || getsockname(fd, (struct sockaddr *)&address, &len) ||
+      getnameinfo((struct sockaddr *)&address, len, ip, sizeof(ip), port,
+                  sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV))
+    return false;
+  int n = snprintf(authority, sizeof(authority),
+                   address.ss_family == AF_INET6 ? "[%s]:%s" : "%s:%s", ip, port);
+  if (!strcmp(port, "80") && n >= 3)
+    n -= 3;
+  return n > 0 && (size_t)n < sizeof(authority) && size == (size_t)n &&
+      !memcmp(host, authority, size);
+}
 static void serve_client(struct http_pool *pool, int fd) {
   char headers[16384];
   size_t used = 0, header_size = 0;
@@ -78,7 +115,10 @@ static void serve_client(struct http_pool *pool, int fd) {
       (strcmp(version, "HTTP/1.1") && strcmp(version, "HTTP/1.0")))
     goto done;
   size_t content_length = 0;
-  bool length_seen = false;
+  const char *host = NULL;
+  size_t host_size = 0;
+  bool length_seen = false, host_duplicate = false;
+  bool update_header = false, update_site = true;
   for (char *line = strstr(headers, "\r\n");
        line && line < headers + header_size - 2;) {
     line += 2;
@@ -87,6 +127,27 @@ static void serve_client(struct http_pool *pool, int fd) {
       goto done;
     if (!strncasecmp(line, "Transfer-Encoding:", 18))
       goto done;
+    if (!strncasecmp(line, "Host:", 5)) {
+      host_duplicate = host != NULL;
+      host = line + 5;
+      while (*host == ' ' || *host == '\t')
+        host++;
+      host_size = (size_t)(end - host);
+    }
+    if (!strncasecmp(line, "X-SmartDNS-Update:", 18)) {
+      const char *value = line + 18;
+      while (*value == ' ' || *value == '\t')
+        value++;
+      update_header = end - value == 1 && *value == '1';
+    }
+    if (!strncasecmp(line, "Sec-Fetch-Site:", 15)) {
+      const char *value = line + 15;
+      while (*value == ' ' || *value == '\t')
+        value++;
+      update_site = update_site &&
+          ((end - value == 11 && !memcmp(value, "same-origin", 11)) ||
+           (end - value == 4 && !memcmp(value, "none", 4)));
+    }
     if (!strncasecmp(line, "Content-Length:", 15)) {
       if (length_seen)
         goto done;
@@ -100,6 +161,14 @@ static void serve_client(struct http_pool *pool, int fd) {
       content_length = (size_t)length;
     }
     line = end;
+  }
+  if (!strncmp(target, "/api/manager-update/", 20)) {
+    bool approved = update_header && update_site;
+    if (!strcmp(target, "/api/manager-update/uninstall"))
+      approved = approved && !host_duplicate && router_authority(fd, host, host_size);
+    m_update_http(pool->manager, method, target, approved, fd,
+                  headers + header_size, used - header_size, content_length, &response);
+    goto reply;
   }
   if (strcmp(method, "GET")) {
     pthread_mutex_lock(&pool->body_lock);
@@ -149,24 +218,9 @@ static void serve_client(struct http_pool *pool, int fd) {
     response.status = 405;
     m_buffer(&response.body, "Method not allowed", 18);
   }
-  struct buffer output = {0};
-  m_printf(&output,
-           "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: "
-           "%zu\r\nConnection: close\r\nX-Content-Type-Options: "
-           "nosniff\r\nCache-Control: no-store\r\n",
-           response.status,
-           response.status == 200   ? "OK"
-           : response.status == 404 ? "Not Found"
-                                    : "Bad Request",
-           response.type ? response.type : "application/octet-stream",
-           response.body.size);
-  if (response.filename)
-    m_printf(&output, "Content-Disposition: attachment; filename=%s\r\n",
-             response.filename);
-  m_buffer(&output, "\r\n", 2);
-  if (!socket_send(fd, output.data, output.size))
-    socket_send(fd, response.body.data, response.body.size);
-  free(output.data);
+reply:
+  if (!response.deferred)
+    m_http_reply(fd, &response);
 done:
   free(body);
   free(response.body.data);
@@ -370,6 +424,9 @@ static int serve(struct manager *m) {
 }
 int manager_main(int argc, char **argv) {
   const char *mode = argc > 1 ? argv[1] : "serve";
+  if (!strcmp(mode, "web-update") || !strcmp(mode, "web-uninstall") ||
+      !strcmp(mode, "verify-update-package"))
+    return m_update_main(argc, argv);
   if (!strcmp(mode, "install") || !strcmp(mode, "uninstall") ||
       !strcmp(mode, "update"))
     return m_install_main(argc, argv);

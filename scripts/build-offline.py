@@ -2,7 +2,7 @@
 """Build a complete offline kit from verified local release packages."""
 import argparse,hashlib,pathlib,shutil,zipfile,json,tarfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-VERSION='0.7.2'
+VERSION='0.7.3'
 parser=argparse.ArgumentParser()
 parser.add_argument('--dist',type=pathlib.Path,default=ROOT/f'dist-v{VERSION}')
 parser.add_argument('--output-dir',type=pathlib.Path,default=ROOT.parent/f'SmartDNS-Manager-v{VERSION}-offline')
@@ -19,7 +19,7 @@ for p in DIST.glob(f'smartdns-manager-v{VERSION}-*.tar.gz'):
  shutil.copyfile(p,OUT/'packages'/p.name)
 assert len(list((OUT/'packages').glob('*.tar.gz')))==8
 shutil.copyfile(ROOT/'packaging/install-local.sh',OUT/'install-local.sh')
-text='''SmartDNS Manager 0.7.2 — автономный установщик
+text='''SmartDNS Manager 0.7.3 — автономный установщик
 
 1. Распакуйте ZIP на компьютере. Передайте ВСЮ папку в /tmp/smartdns-kit на роутере.
 2. Подключитесь по root SSH, выполните:

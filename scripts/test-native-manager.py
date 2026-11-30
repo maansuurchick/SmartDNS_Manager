@@ -6,9 +6,9 @@ VERSION=re.search(r'project\(smartdns_core VERSION ([0-9.]+)',(ROOT/'core/CMakeL
 p=argparse.ArgumentParser();p.add_argument('--binary',default='work/build/amd64/smartdns-core');a=p.parse_args();BINARY=str((ROOT/a.binary).resolve());ENV=os.environ.copy();OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def port():
  s=socket.socket();s.bind(('127.0.0.1',0));n=s.getsockname()[1];s.close();return n
-def request(base,path,method='GET',data=None,raw=False,expected=200):
+def request(base,path,method='GET',data=None,raw=False,expected=200,headers=None):
  body=data if isinstance(data,bytes) else None if data is None else json.dumps(data).encode()
- req=urllib.request.Request(base+path,data=body,method=method,headers={'Content-Type':'application/json'})
+ req=urllib.request.Request(base+path,data=body,method=method,headers={'Content-Type':'application/json',**(headers or {})})
  try:r=OPENER.open(req,timeout=45)
  except urllib.error.HTTPError as e:r=e
  with r:
@@ -37,7 +37,18 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   else:raise AssertionError('panel not ready')
   assert status['dns_ok'] and status['dns_running'] and status['version']==VERSION,status
   assert b'{{MANAGER_VERSION}}' not in request(base,'/',raw=True)
-  for asset in ['app.js','observe.js','style.css','diagnostics.css','dashboard.css']:assert len(request(base,'/'+asset,raw=True))>100
+  for asset in ['app.js','observe.js','update.js','style.css','diagnostics.css','dashboard.css']:assert len(request(base,'/'+asset,raw=True))>100
+  update=request(base,'/api/manager-update/status')
+  assert update['current']==VERSION and update['stage']=='idle' and update['supported'] is False
+  request(base,'/api/manager-update/upload','POST',b'\x1f\x8b\x00',expected=403)
+  request(base,'/api/manager-update/check','POST',expected=403,headers={'X-SmartDNS-Update':'1','Sec-Fetch-Site':'cross-site'})
+  request(base,'/api/manager-update/check','POST',expected=409,headers={'X-SmartDNS-Update':'1','Sec-Fetch-Site':'same-origin'})
+  removal='/api/manager-update/uninstall';confirmed='УДАЛИТЬ'.encode()
+  trusted={'X-SmartDNS-Update':'1','Sec-Fetch-Site':'same-origin'}
+  request(base,removal,'POST',confirmed,expected=403)
+  request(base,removal,'POST',confirmed,expected=403,headers={**trusted,'Host':'example.test'})
+  request(base,removal,'POST',confirmed,expected=403,headers={**trusted,'Sec-Fetch-Site':'cross-site'})
+  request(base,removal,'POST',confirmed,expected=409,headers=trusted)
   cfg=request(base,'/api/config');original=copy.deepcopy(cfg)
   assert cfg['query_log_enabled'] is False
   assert cfg['hosts_enabled'] is False and not any(s['enabled'] for s in cfg['sources'])

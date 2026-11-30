@@ -477,11 +477,12 @@ static int verify_original_dns(struct installation *i) {
   json_object_put(endpoints);
   return m_error(&i->m, "Не подтверждена работа исходного системного DNS");
 }
-/* Shared by failed install, interrupted install and explicit removal. */
-static int restore_original_dns(struct installation *i) {
+static int restore_original_dns(struct installation *i, bool verify) {
   if (route_dns(i, false) || (i->keenetic && registration_present(i) != 0) ||
       run_command(i, i->m.init, "stop", NULL, NULL, NULL))
     goto protect;
+  if (!verify)
+    return 0;
   for (unsigned n = 0; n < 4; n++) {
     if (!verify_original_dns(i))
       return 0;
@@ -491,8 +492,9 @@ static int restore_original_dns(struct installation *i) {
 protect:
   run_command(i, i->m.init, "start", NULL, NULL, NULL);
   route_dns(i, true);
-  return m_error(&i->m, "Восстановление исходного DNS не подтверждено; "
-                        "SmartDNS и файлы сохранены");
+  return m_error(&i->m, verify ?
+      "Восстановление исходного DNS не подтверждено; SmartDNS и файлы сохранены" :
+      "Не удалось восстановить настройки штатного DNS; SmartDNS и файлы сохранены");
 }
 static int free_port(unsigned port) {
   for (unsigned type = 0; type < 2; type++) {
@@ -747,7 +749,7 @@ static int recover_install(struct installation *i) {
     if (!valid)
       return m_error(&i->m, "Файл прерванной установки изменён: %s", paths[n]);
   }
-  if (m_bool(i->owner, "dns_touched") && restore_original_dns(i))
+  if (m_bool(i->owner, "dns_touched") && restore_original_dns(i, true))
     return -1;
   if (!access(i->panel, X_OK))
     run_command(i, i->panel, "stop", NULL, NULL, NULL);
@@ -867,7 +869,7 @@ int m_install_main(int argc, char **argv) {
     }
     if (validate_files(i, true))
       goto done;
-    if (restore_original_dns(i))
+    if (restore_original_dns(i, false))
       goto done;
     if (stop_services(i) || cleanup(i))
       goto done;
@@ -1117,7 +1119,7 @@ rollback: {
   char failure[512];
   snprintf(failure, sizeof(failure), "%s",
            *i->m.error ? i->m.error : "ошибка запуска");
-  bool restored = !m_bool(i->owner, "dns_touched") || !restore_original_dns(i);
+  bool restored = !m_bool(i->owner, "dns_touched") || !restore_original_dns(i, true);
   if (restored && !stop_services(i))
     cleanup(i);
   m_error(&i->m, "Установка отменена: %s%s", failure,

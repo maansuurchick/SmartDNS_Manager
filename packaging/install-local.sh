@@ -20,7 +20,7 @@ case "$(uname -m)" in
   case "$endian" in 1) arch=mipsle;; 2) arch=mips;; *) echo 'Не определён порядок байтов MIPS'; exit 1;; esac;;
  *) echo 'Архитектура не поддерживается' >&2; exit 1;;
 esac
-rel=packages/smartdns-manager-v0.7.2-$platform-$arch.tar.gz
+rel=packages/smartdns-manager-v0.7.3-$platform-$arch.tar.gz
 archive=$here/$rel
 expected=$(awk -v f="$rel" '$2==f {print $1}' "$here/SHA256SUMS")
 [ "${#expected}" = 64 ] && [ -f "$archive" ] || { echo 'Нет пакета для этой платформы/архитектуры'; exit 1; }
@@ -32,7 +32,7 @@ trap 'exit 1' HUP INT TERM
 tar -xzf "$archive" -C "$temp"
 (cd "$temp" && sha256sum -c SHA256SUMS >/dev/null)
 [ "$(cat "$temp/platform.txt")" = "$platform $arch" ] || exit 1
-"$temp/bin/smartdns-manager" -version | grep 'SmartDNS Manager 0.7.2' >/dev/null
+"$temp/bin/smartdns-manager" -version | grep 'SmartDNS Manager 0.7.3' >/dev/null
 if [ "$check" = 1 ]; then echo "Пакет проверен: $platform / $arch. Установка не выполнялась."; exit 0; fi
 [ "$(id -u)" = 0 ] || { echo 'Запустите от root'; exit 1; }
 if [ "$update" = 1 ]; then
