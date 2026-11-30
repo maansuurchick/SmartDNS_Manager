@@ -1,0 +1,9 @@
+# OpenWrt
+
+Нужны root, dnsmasq, UCI, procd и рабочий интернет/DNS. Поддерживаются ARM64, ARMv7 VFPv3-D16, MIPS LE/BE softfloat и amd64. Из распакованного подходящего пакета: `sh install.sh`. Панель: http://LAN_IP:8092/.
+
+Файл: /usr/sbin/smartdns-manager. Службы: /etc/init.d/smartdns-dns и /etc/init.d/smartdns-manager. DNS-конфиг: /etc/smartdns.conf; данные: /etc/smartdns-manager/; владение установкой: /etc/smartdns-manager-install/owner.json.
+
+dnsmasq сохраняет порт 53 и передаёт запросы на 127.0.0.1:5354. Исходные noresolv и серверы сохраняются; условные маршруты DNS остаются. После регистрации проверяется локальная служебная запись. При ошибке возвращается исходная конфигурация.
+
+Полное удаление выполняется командой `/usr/sbin/smartdns-manager uninstall --yes`. Оно возвращает сохранённые настройки dnsmasq и удаляет собственные службы и данные после проверки DNS. Версии 0.6.x и новее обновляются через `sh install.sh --update` из нового пакета. Онлайн-команда и инструкция для автономного комплекта приведены в [README](../README.md). Аппаратное испытание OpenWrt остаётся отдельной проверкой.

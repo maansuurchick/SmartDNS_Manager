@@ -1,0 +1,387 @@
+package coretest
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+func nativeBinary(t *testing.T) string {
+	t.Helper()
+	name := os.Getenv("SMARTDNS_C11_BINARY")
+	if name == "" {
+		t.Skip("set SMARTDNS_C11_BINARY for native core tests")
+	}
+	path, err := filepath.Abs(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func launchNative(t *testing.T, binary, config string) (*http.Client, func()) {
+	t.Helper()
+	command := exec.Command(binary, "-c", config)
+	var output bytes.Buffer
+	command.Stderr = &output
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		command.Process.Signal(os.Interrupt)
+		command.Wait()
+		if text := output.String(); strings.Contains(text, "Sanitizer") || strings.Contains(text, "runtime error:") {
+			t.Errorf("native instrumentation failure\n%s", text)
+		}
+	}
+	t.Cleanup(stop)
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", config+".sock")
+	}}
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	t.Cleanup(transport.CloseIdleConnections)
+	for i := 0; i < 100; i++ {
+		response, err := client.Get("http://localhost/snapshot?summary=1")
+		if err == nil {
+			response.Body.Close()
+			if response.StatusCode == 200 {
+				return client, stop
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stop()
+	t.Fatalf("native service not ready\n%s", output.String())
+	return nil, nil
+}
+
+func TestNativeGatewayPolicyAndNTP(t *testing.T) {
+	binary := nativeBinary(t)
+	dir := t.TempDir()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Native DNS test"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:    []string{"location.cloudflare-gateway.com"},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := x509.MarshalPKCS8PrivateKey(private)
+	pair, err := tls.X509KeyPair(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := filepath.Join(dir, "ca.pem")
+	os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600)
+	var failed atomic.Bool
+	var fallbackCalls atomic.Int64
+	newServer := func(fallback bool) *httptest.Server {
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !fallback && failed.Load() {
+				w.WriteHeader(503)
+				return
+			}
+			if fallback {
+				fallbackCalls.Add(1)
+			}
+			wire, _ := io.ReadAll(r.Body)
+			q := new(dns.Msg)
+			if q.Unpack(wire) != nil || len(q.Question) != 1 {
+				w.WriteHeader(400)
+				return
+			}
+			answer := new(dns.Msg).SetReply(q)
+			if q.Question[0].Name == "blocked.test." {
+				answer.Rcode = dns.RcodeNameError
+			} else {
+				address := "203.0.113.50"
+				if fallback {
+					address = "4.4.4.4"
+				}
+				answer.Answer = []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP(address),
+				}}
+			}
+			wire, _ = answer.Pack()
+			w.Header().Set("Content-Type", "application/dns-message")
+			w.Write(wire)
+		}))
+		server.TLS = &tls.Config{Certificates: []tls.Certificate{pair}}
+		server.Listener.Close()
+		server.Listener, err = net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		return server
+	}
+	gateway, fallback := newServer(false), newServer(true)
+	bootstrapSocket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clockCalls atomic.Int64
+	bootstrap := &dns.Server{PacketConn: bootstrapSocket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		answer := new(dns.Msg).SetReply(q)
+		address := "192.0.2.1"
+		if q.Question[0].Name == "clock.example.org." {
+			clockCalls.Add(1)
+			address = "9.9.9.9"
+		}
+		if q.Question[0].Qtype == dns.TypeA {
+			answer.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.ParseIP(address),
+			}}
+		} else if q.Question[0].Qtype == dns.TypeAAAA {
+			answer.Answer = []dns.RR{&dns.AAAA{
+				Hdr:  dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+				AAAA: net.IPv6loopback,
+			}}
+		}
+		w.WriteMsg(answer)
+	})}
+	go bootstrap.ActivateAndServe()
+	defer bootstrap.Shutdown()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	listener.Close()
+	hosts, config := filepath.Join(dir, "hosts"), filepath.Join(dir, "dns.conf")
+	os.WriteFile(hosts, []byte("1.1.1.1 local.test\n"), 0600)
+	_, gatewayPort, _ := net.SplitHostPort(strings.TrimPrefix(gateway.URL, "https://"))
+	writeConfig := func(allowFallback, local bool) {
+		text := fmt.Sprintf("listen %s\nhosts %s\nupstream %s/dns-query\nbootstrap %s\n"+
+			"dns_profile gateway\ngateway_endpoint https://location.cloudflare-gateway.com:%s/dns-query\n"+
+			"gateway_local %t\ngateway_fallback %t\nntp_bootstrap off\nntp_bootstrap clock.example.org\nca_file %s\n",
+			address, hosts, fallback.URL, bootstrapSocket.LocalAddr(), gatewayPort, local, allowFallback, ca)
+		if err := os.WriteFile(config, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := func(name string, code int, ip string) {
+		t.Helper()
+		client := &dns.Client{Timeout: 5 * time.Second}
+		answer, _, err := client.Exchange(new(dns.Msg).SetQuestion(name, dns.TypeA), address)
+		if err != nil || answer == nil || answer.Rcode != code {
+			t.Fatalf("%s: %v, %v", name, answer, err)
+		}
+		if ip != "" && (len(answer.Answer) != 1 || answer.Answer[0].(*dns.A).A.String() != ip) {
+			t.Fatalf("%s: wrong answer %v", name, answer)
+		}
+	}
+	writeConfig(false, false)
+	control, stop := launchNative(t, binary, config)
+	query("local.test.", dns.RcodeSuccess, "203.0.113.50")
+	query("blocked.test.", dns.RcodeNameError, "")
+	failed.Store(true)
+	query("failure.test.", dns.RcodeServerFailure, "")
+	query("clock.example.org.", dns.RcodeSuccess, "9.9.9.9")
+	clocks := clockCalls.Load()
+	query("evil.clock.example.org.", dns.RcodeServerFailure, "")
+	if clocks != clockCalls.Load() || fallbackCalls.Load() != 0 {
+		t.Fatal("strict Gateway or exact NTP allowlist was bypassed")
+	}
+	response, err := control.Get("http://localhost/snapshot?summary=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state struct{ Total int }
+	err = json.NewDecoder(response.Body).Decode(&state)
+	response.Body.Close()
+	if err != nil || state.Total != 5 {
+		t.Fatalf("incorrect native counters: %+v, %v", state, err)
+	}
+	stop()
+	writeConfig(true, true)
+	_, stop = launchNative(t, binary, config)
+	query("local.test.", dns.RcodeSuccess, "1.1.1.1")
+	query("fallback.test.", dns.RcodeSuccess, "4.4.4.4")
+	if fallbackCalls.Load() == 0 {
+		t.Fatal("allowed Gateway fallback did not use the ordinary pool")
+	}
+	stop()
+
+	// The snapshot marker advances on each reload, so assertions run against
+	// the new table and cannot accidentally accept the previous cached answer.
+	failed.Store(false)
+	groupRules := "# smartdns-group local.test rules\n" +
+		"# smartdns-group *.routed.test rules\n" +
+		"# smartdns-group plain.routed.test ordinary\n" +
+		"# smartdns-group-dns rules %s/dns-query\n" +
+		"# smartdns-group-dns shared %s/dns-query\n"
+	writeHosts := func(disabled bool, marker, server string) {
+		t.Helper()
+		alias := strings.Replace(server, "[::1]", "[0:0:0:0:0:0:0:1]", 1)
+		text := fmt.Sprintf(groupRules, server, alias) + "1.1.1.1 local.test\n1.0.0.1 " + marker + ".snapshot.smartdns.example.com\n"
+		if disabled {
+			text = "# smartdns-disable-local\n" + text
+		}
+		if err := os.WriteFile(hosts+".new", []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(hosts+".new", hosts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const first = "0123456789abcdef0123456789abcdef"
+	const second = "abcdef0123456789abcdef0123456789"
+	type serverStatus struct {
+		Server, Pool, State string
+		Checks, Failures    int
+	}
+	snapshotServers := func() []serverStatus {
+		t.Helper()
+		resp, err := control.Get("http://localhost/snapshot?summary=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var snapshot struct{ Upstreams []serverStatus }
+		if err := json.NewDecoder(resp.Body).Decode(&snapshot); err != nil || resp.StatusCode != 200 {
+			t.Fatalf("server snapshot status %d: %v", resp.StatusCode, err)
+		}
+		return snapshot.Upstreams
+	}
+	writeHosts(true, first, fallback.URL)
+	writeConfig(false, true)
+	control, stop = launchNative(t, binary, config)
+	query("local.test.", dns.RcodeSuccess, "203.0.113.50")
+	query("one.routed.test.", dns.RcodeSuccess, "203.0.113.50")
+	if servers := snapshotServers(); len(servers) != 1 || servers[0].Pool != "primary" {
+		t.Fatalf("unexpected Gateway server list: %+v", servers)
+	}
+	stop()
+	normal := fmt.Sprintf("listen %s\nhosts %s\nupstream %s/dns-query\nfallback %s/reserve\n"+
+		"bootstrap %s\nca_file %s\n", address, hosts, fallback.URL, fallback.URL, bootstrapSocket.LocalAddr(), ca)
+	if err := os.WriteFile(config, []byte(normal), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeHosts(false, first, gateway.URL)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"query_log_enabled":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	control, stop = launchNative(t, binary, config)
+	query("local.test.", dns.RcodeSuccess, "1.1.1.1")
+	query("one.routed.test.", dns.RcodeSuccess, "4.4.4.4")
+	if servers := snapshotServers(); len(servers) != 2 || servers[1].Pool != "reserve" {
+		t.Fatalf("group DNS should be inactive with HOSTS enabled: %+v", servers)
+	}
+	writeHosts(true, second, gateway.URL)
+	response, err = control.Post("http://localhost/reload", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != 200 {
+		t.Fatalf("reload status %d", response.StatusCode)
+	}
+	ready := false
+	for i := 0; i < 100; i++ {
+		check := new(dns.Msg).SetQuestion("check-1."+second+".snapshot.smartdns.example.com.", dns.TypeA)
+		answer, _, err := (&dns.Client{Timeout: 500 * time.Millisecond}).Exchange(check, address)
+		if err == nil && answer != nil && len(answer.Answer) == 1 {
+			if record, ok := answer.Answer[0].(*dns.A); ok && record.A.String() == "1.0.0.1" {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("group routing snapshot did not reload")
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		servers := snapshotServers()
+		if len(servers) != 3 || servers[0].Pool != "primary" || servers[1].Pool != "reserve" ||
+			servers[2].Pool != "group" || servers[2].Server != gateway.URL+"/dns-query" {
+			t.Fatalf("expected one group server after the ordinary pools: %+v", servers)
+		}
+		if servers[2].State == "up" && servers[2].Checks == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("group DNS was not checked in the background: %+v", servers)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	query("local.test.", dns.RcodeSuccess, "203.0.113.50")
+	query("one.routed.test.", dns.RcodeSuccess, "203.0.113.50")
+	query("one.routed.test.", dns.RcodeSuccess, "203.0.113.50")
+	query("plain.routed.test.", dns.RcodeSuccess, "4.4.4.4")
+	query("not-matched.test.", dns.RcodeSuccess, "4.4.4.4")
+	response, err = control.Get("http://localhost/snapshot?limit=20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journal struct {
+		Rows []struct{ Domain, Path, Group, Origin, Upstream string }
+	}
+	err = json.NewDecoder(response.Body).Decode(&journal)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupHits, cacheHits := 0, 0
+	for _, event := range journal.Rows {
+		if event.Domain != "one.routed.test" || event.Group != "rules" || event.Upstream != gateway.URL+"/dns-query" {
+			continue
+		}
+		if event.Path == "group" {
+			groupHits++
+		}
+		if event.Path == "cache" && event.Origin == "group" {
+			cacheHits++
+		}
+	}
+	if groupHits != 1 || cacheHits != 1 {
+		t.Fatalf("expected group and group-cache telemetry, got %+v", journal.Rows)
+	}
+	failed.Store(true)
+	query("failure.routed.test.", dns.RcodeServerFailure, "")
+	if servers := snapshotServers(); len(servers) != 3 || servers[2].State != "down" || servers[2].Failures != 1 {
+		t.Fatalf("group failure was not reported: %+v", servers)
+	}
+	stop()
+}

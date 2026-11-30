@@ -1,0 +1,52 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef SMARTDNS_TRANSPORT_H
+#define SMARTDNS_TRANSPORT_H
+#include "core.h"
+#include <openssl/ssl.h>
+#include <time.h>
+#include <arpa/inet.h>
+
+struct upstream_health {
+    uint64_t checks, failures, latency_ms;
+    time_t checked, last_success, last_failure;
+    bool failed;
+};
+struct upstream {
+    char url[2048], host[256], port[6], path[1536];
+    enum { DNS_DOQ, DNS_DOT, DNS_DOH } protocol;
+    SSL *tls;
+    int fd;
+    void *quic;
+    char addresses[16][INET6_ADDRSTRLEN];
+    size_t address_count;
+    uint64_t address_expires, last_used;
+    struct upstream_health health;
+    bool short_idle;
+};
+struct bootstrap_servers {
+    const char **addresses;
+    size_t count;
+};
+int upstream_init(struct upstream *server, const char *url);
+void upstream_free(struct upstream *server);
+void upstream_disconnect(struct upstream *server);
+int transport_init(const char *cafile);
+void transport_cleanup(void);
+SSL_CTX *transport_tls_context(void);
+uint64_t dns_now_ms(void);
+int dns_wait(int fd, short events, uint64_t deadline);
+bool dns_cancelled(void);
+int upstream_exchange(struct upstream *server, const struct bootstrap_servers *bootstrap,
+                      const char *cafile, const uint8_t *query, size_t length,
+                      uint8_t answer[DNS_MAX_PACKET], size_t *answer_length,
+                      uint64_t deadline);
+int bootstrap_exchange(const char *server, const uint8_t *query, size_t length,
+                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length);
+int bootstrap_exchange_udp(const char *server, const uint8_t *query, size_t length,
+                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length);
+int doq_exchange(struct upstream *server, const char *ip,
+                 const uint8_t *query, size_t length,
+                 uint8_t *answer, size_t *answer_length, uint64_t deadline);
+void doq_close(void *state);
+void doq_maintain(struct upstream *server);
+#endif

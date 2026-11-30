@@ -1,0 +1,601 @@
+/* SPDX-License-Identifier: MIT */
+#include "manager.h"
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <openssl/evp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <wchar.h>
+#include <wctype.h>
+J *m_get(J *o, const char *key) {
+  J *v = NULL;
+  if (o && key && json_object_is_type(o, json_type_object))
+    json_object_object_get_ex(o, key, &v);
+  return v;
+}
+const char *m_str(J *o, const char *k) {
+  J *v = m_get(o, k);
+  return v && json_object_is_type(v, json_type_string)
+             ? json_object_get_string(v)
+             : "";
+}
+int64_t m_int(J *o, const char *k) {
+  return json_object_get_int64(m_get(o, k));
+}
+bool m_bool(J *o, const char *k) {
+  return json_object_get_boolean(m_get(o, k));
+}
+J *m_copy(J *o) {
+  J *v = NULL;
+  if (o && json_object_deep_copy(o, &v, NULL))
+    return NULL;
+  return v;
+}
+void m_add(J *o, const char *k, J *v) { json_object_object_add(o, k, v); }
+void m_text(J *o, const char *k, const char *s) {
+  m_add(o, k, json_object_new_string(s ? s : ""));
+}
+void m_num(J *o, const char *k, int64_t n) {
+  m_add(o, k, json_object_new_int64(n));
+}
+void m_flag(J *o, const char *k, bool b) {
+  m_add(o, k, json_object_new_boolean(b));
+}
+int m_error(struct manager *m, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  vsnprintf(m->error, sizeof(m->error), format, args);
+  va_end(args);
+  return -1;
+}
+void m_hash(const void *data, size_t size, char out[65]) {
+  unsigned char digest[32];
+  unsigned n = 0;
+  EVP_Digest(data, size, digest, &n, EVP_sha256(), NULL);
+  for (unsigned i = 0; i < 32; i++)
+    snprintf(out + 2 * i, 3, "%02x", digest[i]);
+}
+int m_buffer(struct buffer *b, const void *data, size_t n) {
+  if (n > 64 * 1024 * 1024 || b->size > 64 * 1024 * 1024 - n)
+    return -1;
+  if (b->size + n + 1 > b->capacity) {
+    size_t cap = (b->size + n + 1) * 3 / 2 + 256;
+    void *p = realloc(b->data, cap);
+    if (!p)
+      return -1;
+    b->data = p;
+    b->capacity = cap;
+  }
+  memcpy(b->data + b->size, data, n);
+  b->size += n;
+  b->data[b->size] = 0;
+  return 0;
+}
+int m_printf(struct buffer *b, const char *format, ...) {
+  va_list a, c;
+  va_start(a, format);
+  va_copy(c, a);
+  int n = vsnprintf(NULL, 0, format, c);
+  va_end(c);
+  if (n < 0) {
+    va_end(a);
+    return -1;
+  }
+  char *s = malloc((size_t)n + 1);
+  if (!s) {
+    va_end(a);
+    return -1;
+  }
+  vsnprintf(s, (size_t)n + 1, format, a);
+  va_end(a);
+  int r = m_buffer(b, s, (size_t)n);
+  free(s);
+  return r;
+}
+char *m_read(const char *path, size_t limit, size_t *length) {
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return NULL;
+  struct buffer b = {0};
+  char block[8192];
+  size_t n;
+  while ((n = fread(block, 1, sizeof(block), f)))
+    if (b.size + n > limit || m_buffer(&b, block, n)) {
+      free(b.data);
+      fclose(f);
+      return NULL;
+    }
+  if (ferror(f)) {
+    free(b.data);
+    fclose(f);
+    return NULL;
+  }
+  fclose(f);
+  if (!b.data)
+    b.data = calloc(1, 1);
+  if (length)
+    *length = b.size;
+  return b.data;
+}
+static int parents(const char *path) {
+  char p[4096];
+  if (strlen(path) >= sizeof(p))
+    return -1;
+  strcpy(p, path);
+  for (char *c = p + 1; *c; c++)
+    if (*c == '/') {
+      *c = 0;
+      if (mkdir(p, 0700) && errno != EEXIST)
+        return -1;
+      *c = '/';
+    }
+  return 0;
+}
+int m_write(const char *path, const void *data, size_t n) {
+  if (parents(path))
+    return -1;
+  char tmp[4128];
+  if (snprintf(tmp, sizeof(tmp), "%s.new.XXXXXX", path) >= (int)sizeof(tmp))
+    return -1;
+  int fd = mkstemp(tmp);
+  if (fd < 0)
+    return -1;
+  fchmod(fd, 0600);
+  const char *p = data;
+  size_t left = n;
+  int r = 0;
+  while (left) {
+    ssize_t k = write(fd, p, left);
+    if (k < 0 && errno == EINTR)
+      continue;
+    if (k <= 0) {
+      r = -1;
+      break;
+    }
+    p += k;
+    left -= (size_t)k;
+  }
+  if (!r && fsync(fd))
+    r = -1;
+  if (close(fd))
+    r = -1;
+  if (!r && rename(tmp, path))
+    r = -1;
+  if (r)
+    unlink(tmp);
+  else {
+    char dir[4096];
+    strcpy(dir, path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+      *slash = 0;
+      int d = open(*dir ? dir : "/", O_RDONLY | O_DIRECTORY);
+      if (d >= 0) {
+        fsync(d);
+        close(d);
+      }
+    }
+  }
+  return r;
+}
+int m_json_save(const char *p, J *v) {
+  const char *s = json_object_to_json_string_ext(v, JSON_C_TO_STRING_PRETTY);
+  return s ? m_write(p, s, strlen(s)) : -1;
+}
+J *m_json_parse(const char *s) {
+  struct json_tokener *t = json_tokener_new();
+  if (!t)
+    return NULL;
+  json_tokener_set_flags(t, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+  J *v = json_tokener_parse_ex(t, s, (int)strlen(s) + 1);
+  if (json_tokener_get_error(t) != json_tokener_success) {
+    if (v)
+      json_object_put(v);
+    v = NULL;
+  }
+  json_tokener_free(t);
+  return v;
+}
+J *m_json_file(const char *p) {
+  size_t n;
+  char *s = m_read(p, 32 << 20, &n);
+  if (!s || memchr(s, 0, n)) {
+    free(s);
+    return NULL;
+  }
+  J *v = m_json_parse(s);
+  free(s);
+  return v;
+}
+void m_path(struct manager *m, char out[4096], const char *name) {
+  size_t a = strlen(m->dir), b = strlen(name);
+  if (a + b + 2 > 4096) {
+    *out = 0;
+    return;
+  }
+  memcpy(out, m->dir, a);
+  out[a] = '/';
+  memcpy(out + a + 1, name, b + 1);
+}
+int m_save(struct manager *m) {
+  char p[4096];
+  m_path(m, p, "state.json");
+  return m_json_save(p, m->state) ? m_error(m, "Не удалось сохранить состояние")
+                                  : 0;
+}
+bool m_id(const char *s) {
+  size_t n = strlen(s);
+  if (!n || n > 48 || !isalnum((unsigned char)*s) || isupper((unsigned char)*s))
+    return false;
+  for (; *s; s++)
+    if (!(*s >= 'a' && *s <= 'z') && !isdigit((unsigned char)*s) && *s != '_' &&
+        *s != '-')
+      return false;
+  return true;
+}
+static int utf8_codepoint(const char **p, uint32_t *value) {
+  const unsigned char *s = (const unsigned char *)*p;
+  unsigned n;
+  uint32_t v;
+  if (*s < 128) {
+    *value = *s;
+    (*p)++;
+    return 0;
+  }
+  if (*s >= 0xc2 && *s <= 0xdf) {
+    n = 2;
+    v = *s & 31;
+  } else if (*s >= 0xe0 && *s <= 0xef) {
+    n = 3;
+    v = *s & 15;
+  } else if (*s >= 0xf0 && *s <= 0xf4) {
+    n = 4;
+    v = *s & 7;
+  } else
+    return -1;
+  for (unsigned i = 1; i < n; i++) {
+    if (!s[i] || (s[i] & 0xc0) != 0x80)
+      return -1;
+    v = v * 64 + (s[i] & 63);
+  }
+  if ((n == 3 && v < 0x800) || (n == 4 && v < 0x10000) || v > 0x10ffff ||
+      (v >= 0xd800 && v <= 0xdfff))
+    return -1;
+  *p += n;
+  *value = v;
+  return 0;
+}
+int m_lower_utf8(const char *input, char *out, size_t cap) {
+  size_t pos = 0;
+  while (*input) {
+    uint32_t cp;
+    if (utf8_codepoint(&input, &cp))
+      return -1;
+    cp = (uint32_t)towlower((wint_t)cp);
+    char bytes[4];
+    size_t n;
+    if (cp < 128) {
+      bytes[0] = (char)cp;
+      n = 1;
+    } else if (cp < 2048) {
+      bytes[0] = (char)(0xc0 | (cp >> 6));
+      bytes[1] = (char)(0x80 | (cp & 63));
+      n = 2;
+    } else if (cp < 65536) {
+      bytes[0] = (char)(0xe0 | (cp >> 12));
+      bytes[1] = (char)(0x80 | ((cp >> 6) & 63));
+      bytes[2] = (char)(0x80 | (cp & 63));
+      n = 3;
+    } else {
+      bytes[0] = (char)(0xf0 | (cp >> 18));
+      bytes[1] = (char)(0x80 | ((cp >> 12) & 63));
+      bytes[2] = (char)(0x80 | ((cp >> 6) & 63));
+      bytes[3] = (char)(0x80 | (cp & 63));
+      n = 4;
+    }
+    if (pos + n >= cap)
+      return -1;
+    memcpy(out + pos, bytes, n);
+    pos += n;
+  }
+  out[pos] = 0;
+  return 0;
+}
+static unsigned adapt_bias(uint64_t delta, unsigned points, bool first) {
+  delta = first ? delta / 700 : delta / 2;
+  delta += delta / points;
+  unsigned k = 0;
+  while (delta > 455) {
+    delta /= 35;
+    k += 36;
+  }
+  return k + (unsigned)(36 * delta / (delta + 38));
+}
+static int idn_label(const uint32_t *cp, size_t count, char out[64]) {
+  size_t used = 0, basic = 0;
+  bool extended = false;
+  for (size_t i = 0; i < count; i++)
+    if (cp[i] >= 128)
+      extended = true;
+  if (extended) {
+    memcpy(out, "xn--", 4);
+    used = 4;
+  }
+  for (size_t i = 0; i < count; i++)
+    if (cp[i] < 128) {
+      if (used >= 63)
+        return -1;
+      out[used++] = (char)cp[i];
+      basic++;
+    }
+  if (!extended) {
+    out[used] = 0;
+    return (int)used;
+  }
+  if (basic) {
+    if (used >= 63)
+      return -1;
+    out[used++] = '-';
+  }
+  uint64_t delta = 0;
+  uint32_t n = 128;
+  unsigned bias = 72;
+  size_t handled = basic;
+  while (handled < count) {
+    uint32_t next = UINT32_MAX;
+    for (size_t i = 0; i < count; i++)
+      if (cp[i] >= n && cp[i] < next)
+        next = cp[i];
+    delta += (uint64_t)(next - n) * (handled + 1);
+    if (delta > UINT32_MAX)
+      return -1;
+    n = next;
+    for (size_t i = 0; i < count; i++) {
+      if (cp[i] < n && ++delta > UINT32_MAX)
+        return -1;
+      if (cp[i] != n)
+        continue;
+      uint64_t q = delta;
+      for (unsigned k = 36;; k += 36) {
+        unsigned t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+        if (q < t)
+          break;
+        unsigned digit = t + (unsigned)((q - t) % (36 - t));
+        if (used >= 63)
+          return -1;
+        out[used++] = (char)(digit < 26 ? 'a' + digit : '0' + digit - 26);
+        q = (q - t) / (36 - t);
+      }
+      if (used >= 63)
+        return -1;
+      out[used++] = (char)(q < 26 ? 'a' + q : '0' + q - 26);
+      bias = adapt_bias(delta, (unsigned)handled + 1, handled == basic);
+      delta = 0;
+      handled++;
+    }
+    delta++;
+    n++;
+  }
+  out[used] = 0;
+  return (int)used;
+}
+bool m_domain(char *s) {
+  size_t length = strlen(s);
+  if (!length || length > 253)
+    return false;
+  if (s[length - 1] == '.')
+    s[--length] = 0;
+  const char *input = s;
+  char output[256];
+  size_t used = 0;
+  bool wild = !strncmp(input, "*.", 2);
+  if (wild) {
+    memcpy(output, "*.", 2);
+    used = 2;
+    input += 2;
+  }
+  unsigned labels = 0;
+  while (*input) {
+    uint32_t cp[128];
+    size_t count = 0;
+    while (*input) {
+      uint32_t c;
+      if (utf8_codepoint(&input, &c))
+        return false;
+      if (c == '.' || c == 0x3002 || c == 0xff0e || c == 0xff61)
+        break;
+      if (c >= 0xff01 && c <= 0xff5e)
+        c -= 0xfee0;
+      c = (uint32_t)towlower((wint_t)c);
+      if (count == 128)
+        return false;
+      if (c < 128) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+          return false;
+      } else if (!iswalnum((wint_t)c) && !(c >= 0x300 && c <= 0x36f))
+        return false;
+      cp[count++] = c;
+    }
+    if (!count || cp[0] == '-' || cp[count - 1] == '-')
+      return false;
+    char label[64];
+    int n = idn_label(cp, count, label);
+    if (n < 1 || used + (size_t)n + 1 >= sizeof(output))
+      return false;
+    if (labels++)
+      output[used++] = '.';
+    memcpy(output + used, label, (size_t)n);
+    used += (size_t)n;
+  }
+  if (labels < 2 || used > 253)
+    return false;
+  output[used] = 0;
+  uint8_t ip[16];
+  if (inet_pton(AF_INET, output + (wild ? 2 : 0), ip) == 1 ||
+      inet_pton(AF_INET6, output + (wild ? 2 : 0), ip) == 1)
+    return false;
+  strcpy(s, output);
+  return true;
+}
+bool m_public(const char *s) {
+  static const struct {
+    const char *ip;
+    unsigned bits;
+  } denied[] = {{"0.0.0.0", 8},     {"10.0.0.0", 8},      {"100.64.0.0", 10},
+                {"127.0.0.0", 8},   {"169.254.0.0", 16},  {"172.16.0.0", 12},
+                {"192.0.0.0", 24},  {"192.0.2.0", 24},    {"192.168.0.0", 16},
+                {"198.18.0.0", 15}, {"198.51.100.0", 24}, {"203.0.113.0", 24},
+                {"224.0.0.0", 4},   {"240.0.0.0", 4},     {"::", 96},
+                {"64:ff9b::", 96},  {"64:ff9b:1::", 48},  {"100::", 64},
+                {"2001::", 23},     {"2001:db8::", 32},   {"2002::", 16},
+                {"3fff::", 20},     {"fc00::", 7},        {"fe80::", 10},
+                {"ff00::", 8}};
+  uint8_t address[16], net[16];
+  int family = inet_pton(AF_INET, s, address) == 1 ? AF_INET : AF_INET6;
+  if (family == AF_INET6 && inet_pton(family, s, address) != 1)
+    return false;
+  if (family == AF_INET6 &&
+      !memcmp(address, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12)) {
+    char v4[16];
+    inet_ntop(AF_INET, address + 12, v4, sizeof(v4));
+    return m_public(v4);
+  }
+  for (size_t i = 0; i < sizeof(denied) / sizeof(*denied); i++)
+    if (inet_pton(family, denied[i].ip, net) == 1) {
+      unsigned bytes = denied[i].bits / 8, bits = denied[i].bits % 8;
+      if (!memcmp(address, net, bytes) &&
+          (!bits || ((address[bytes] ^ net[bytes]) >> (8 - bits)) == 0))
+        return false;
+    }
+  return true;
+}
+bool m_contains(J *a, const char *s) {
+  if (!a || !s || !json_object_is_type(a, json_type_array))
+    return false;
+  for (size_t i = 0; i < json_object_array_length(a); i++)
+    if (json_object_is_type(json_object_array_get_idx(a, i),
+                            json_type_string) &&
+        !strcmp(json_object_get_string(json_object_array_get_idx(a, i)), s))
+      return true;
+  return false;
+}
+static int key_cmp(const void *a, const void *b) {
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+char **m_keys(J *o, size_t *n) {
+  *n = o ? json_object_object_length(o) : 0;
+  char **keys = calloc(*n ? *n : 1, sizeof(*keys));
+  if (!keys || !o)
+    return keys;
+  size_t i = 0;
+  {
+    json_object_object_foreach(o, k, v) {
+      (void)v;
+      keys[i++] = (char *)k;
+    }
+  }
+  qsort(keys, *n, sizeof(*keys), key_cmp);
+  return keys;
+}
+int m_exec(const char *path, char *const argv[], struct buffer *out,
+           unsigned seconds) {
+  int pipefd[2];
+  if (pipe(pipefd))
+    return -1;
+  fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+  fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return -1;
+  }
+  if (!pid) {
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    setpgid(0, 0);
+    dup2(pipefd[1], 1);
+    dup2(pipefd[1], 2);
+    close(pipefd[0]);
+    close(pipefd[1]);
+    execvp(path, argv);
+    _exit(127);
+  }
+  close(pipefd[1]);
+  setpgid(pid, pid);
+  fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+  uint64_t end = dns_now_ms() + (uint64_t)seconds * 1000;
+  int status = 0;
+  bool exited = false;
+  char bytes[4096];
+  while (!exited && dns_now_ms() < end && !m_manager_stopping()) {
+    ssize_t n;
+    while ((n = read(pipefd[0], bytes, sizeof(bytes))) > 0)
+      if (out && out->size < (32U << 20))
+        m_buffer(out, bytes, (size_t)n);
+    pid_t done = waitpid(pid, &status, WNOHANG);
+    if (done == pid)
+      exited = true;
+    else if (done < 0 && errno != EINTR)
+      break;
+    else {
+      struct pollfd p = {pipefd[0], POLLIN, 0};
+      poll(&p, 1, 25);
+    }
+  }
+  if (!exited) {
+    kill(-pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    status = -1;
+  }
+  ssize_t n;
+  while ((n = read(pipefd[0], bytes, sizeof(bytes))) > 0)
+    if (out && out->size < (32U << 20))
+      m_buffer(out, bytes, (size_t)n);
+  close(pipefd[0]);
+  return status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+void m_query_parameter(const char *url, const char *key, char *out,
+                       size_t cap) {
+  *out = 0;
+  const char *p = strchr(url, '?');
+  if (!p)
+    return;
+  size_t k = strlen(key);
+  p++;
+  while (*p) {
+    const char *end = strchr(p, '&');
+    if (!end)
+      end = p + strlen(p);
+    if ((size_t)(end - p) > k && p[k] == '=' && !strncmp(p, key, k)) {
+      p += k + 1;
+      size_t n = 0;
+      while (p < end && n + 1 < cap) {
+        char c = *p++;
+        if (c == '%' && end - p >= 2) {
+          char hex[3] = {p[0], p[1], 0}, *last;
+          long v = strtol(hex, &last, 16);
+          if (!*last) {
+            c = (char)v;
+            p += 2;
+          }
+        }
+        out[n++] = c == '+' ? ' ' : c;
+      }
+      out[n] = 0;
+      return;
+    }
+    p = *end ? end + 1 : end;
+  }
+}

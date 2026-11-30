@@ -1,0 +1,741 @@
+/* SPDX-License-Identifier: MIT */
+#include "manager.h"
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+extern const unsigned char smartdns_default_config[];
+extern const size_t smartdns_default_config_size;
+static void add_ip(J *, const char *, const char *);
+static void normalize(J *);
+J *m_default(void) {
+  char *s = malloc(smartdns_default_config_size + 1);
+  if (!s)
+    return NULL;
+  memcpy(s, smartdns_default_config, smartdns_default_config_size);
+  s[smartdns_default_config_size] = 0;
+  J *v = json_tokener_parse(s);
+  free(s);
+  return v;
+}
+static bool interval(int64_t n) {
+  return n == 3 || n == 6 || n == 12 || n == 24;
+}
+int m_validate(struct manager *m, J *c) {
+  if (!c || !json_object_is_type(c, json_type_object) ||
+      m_int(c, "schema") != 1)
+    return m_error(m, "Неподдерживаемый формат настроек");
+  const char *integer_fields[] = {"schema", "interval_hours", "keep_backups",
+                                  "diagnostic_retries",
+                                  "diagnostic_interval_seconds"};
+  for (size_t i = 0; i < 5; i++)
+    if (!json_object_is_type(m_get(c, integer_fields[i]), json_type_int))
+      return m_error(m, "Ожидается целое число: %s", integer_fields[i]);
+  const char *boolean_fields[] = {
+      "auto_update",   "auto_apply",     "check_ips",        "guard_changes",
+      "allow_special", "auto_select_ip", "query_log_enabled", "hosts_enabled"};
+  for (size_t i = 0; i < sizeof(boolean_fields) / sizeof(*boolean_fields); i++)
+    if (m_get(c, boolean_fields[i]) &&
+        !json_object_is_type(m_get(c, boolean_fields[i]), json_type_boolean))
+      return m_error(m, "Ожидается переключатель: %s", boolean_fields[i]);
+  if (!interval(m_int(c, "interval_hours")) || m_int(c, "keep_backups") < 1 ||
+      m_int(c, "keep_backups") > 50 || m_int(c, "diagnostic_retries") < 1 ||
+      m_int(c, "diagnostic_retries") > 3 ||
+      m_int(c, "diagnostic_interval_seconds") < 1 ||
+      m_int(c, "diagnostic_interval_seconds") > 30)
+    return m_error(m, "Неверные интервалы или число резервных копий");
+  const char *listen = m_str(c, "listen"), *colon = strrchr(listen, ':');
+  char *end = NULL;
+  long port = colon ? strtol(colon + 1, &end, 10) : 0;
+  if (!colon || !end || *end || port < 1 || port > 65535 || port == 53 ||
+      port == 5354 || port == 8090 || port == 8091)
+    return m_error(m, "Неверный порт панели");
+  const char *arrays[] = {"sources", "groups", "exclusions", "disabled",
+                          "disabled_imported_groups"};
+  for (size_t i = 0; i < 5; i++) {
+    J *v = m_get(c, arrays[i]);
+    if (!v)
+      m_add(c, arrays[i], json_object_new_array());
+    else if (!json_object_is_type(v, json_type_array))
+      return m_error(m, "Ожидается список: %s", arrays[i]);
+  }
+  const char *objects[] = {"manual", "selected", "pinned", "rule_groups"};
+  for (size_t i = 0; i < 4; i++) {
+    J *v = m_get(c, objects[i]);
+    if (!v)
+      m_add(c, objects[i], json_object_new_object());
+    else if (!json_object_is_type(v, json_type_object))
+      return m_error(m, "Ожидается объект: %s", objects[i]);
+  }
+  J *sources = m_get(c, "sources"), *seen = json_object_new_object();
+  if (json_object_array_length(sources) > 32) {
+    json_object_put(seen);
+    return m_error(m, "Не более 32 источников");
+  }
+  for (size_t i = 0; i < json_object_array_length(sources); i++) {
+    J *s = json_object_array_get_idx(sources, i);
+    const char *id = m_str(s, "id"), *url = m_str(s, "url");
+    bool valid = m_id(id) && !m_get(seen, id) &&
+                 strlen(m_str(s, "name")) <= 120 &&
+                 !strcmp(m_str(s, "format"), "hosts") &&
+                 interval(m_int(s, "interval_hours"));
+    if (!strncmp(url, "local:", 6))
+      valid = valid && m_id(url + 6);
+    else {
+      struct upstream u;
+      valid = valid && !strncmp(url, "https://", 8) && !strchr(url, '@') &&
+              !strchr(url, '#') && !m_source_url(url, &u);
+      if (valid) {
+        uint8_t numeric[16];
+        valid = !strcmp(u.port, "443") &&
+                ((inet_pton(AF_INET, u.host, numeric) != 1 &&
+                  inet_pton(AF_INET6, u.host, numeric) != 1) ||
+                 m_public(u.host));
+        upstream_free(&u);
+      }
+    }
+    if (!valid) {
+      json_object_put(seen);
+      return m_error(m, "Неверный источник или HTTPS URL");
+    }
+    m_flag(seen, id, true);
+  }
+  json_object_put(seen);
+  J *groups = m_get(c, "groups");
+  if (json_object_array_length(groups) > 64)
+    return m_error(m, "Не более 64 групп");
+  seen = json_object_new_object();
+  for (size_t i = 0; i < json_object_array_length(groups); i++) {
+    J *g = json_object_array_get_idx(groups, i);
+    const char *id = m_str(g, "id"), *name = m_str(g, "name");
+    if (!m_id(id) || m_get(seen, id) || !*name || strlen(name) > 256) {
+      json_object_put(seen);
+      return m_error(m, "Неверная группа правил");
+    }
+    J *dns = m_get(g, "dns");
+    if (dns) {
+      struct upstream server;
+      const char *url = m_str(g, "dns");
+      if (!json_object_is_type(dns, json_type_string) ||
+          (*url && upstream_init(&server, url))) {
+        json_object_put(seen);
+        return m_error(m, "Неверный адрес DNS группы");
+      }
+      if (*url)
+        upstream_free(&server);
+    }
+    m_flag(seen, id, true);
+  }
+  J *assign = m_get(c, "rule_groups");
+  if (json_object_object_length(assign) > 200000 ||
+      json_object_object_length(m_get(c, "manual")) > 200000) {
+    json_object_put(seen);
+    return m_error(m, "Не более 200 000 правил");
+  }
+  {
+    json_object_object_foreach(assign, k, v) {
+      char domain[256];
+      snprintf(domain, sizeof(domain), "%s", k);
+      if (!m_domain(domain) || strcmp(domain, k) ||
+          !json_object_is_type(v, json_type_string) ||
+          !m_get(seen, json_object_get_string(v))) {
+        json_object_put(seen);
+        return m_error(m, "Неверное назначение группы");
+      }
+    }
+  }
+  json_object_put(seen);
+  J *manual = m_get(c, "manual");
+  {
+    json_object_object_foreach(manual, k, v) {
+      char domain[256];
+      snprintf(domain, sizeof(domain), "%s", k);
+      if (!m_domain(domain) || !json_object_is_type(v, json_type_array) ||
+          !json_object_array_length(v))
+        return m_error(m, "Неверная ручная запись");
+      for (size_t i = 0; i < json_object_array_length(v); i++) {
+        if (!json_object_is_type(json_object_array_get_idx(v, i),
+                                 json_type_string))
+          return m_error(m, "IP должен быть строкой");
+        const char *ip =
+            json_object_get_string(json_object_array_get_idx(v, i));
+        uint8_t numeric[16];
+        if ((inet_pton(AF_INET, ip, numeric) != 1 &&
+             inet_pton(AF_INET6, ip, numeric) != 1) ||
+            (!m_bool(c, "allow_special") && !m_public(ip)))
+          return m_error(m, "Специальный или неверный IP: %s", ip);
+      }
+    }
+  }
+  J *normalized_manual = json_object_new_object();
+  {
+    json_object_object_foreach(manual, manual_name, manual_values) {
+      char domain[256];
+      snprintf(domain, sizeof(domain), "%s", manual_name);
+      m_domain(domain);
+      for (size_t i = 0; i < json_object_array_length(manual_values); i++) {
+        const char *raw =
+            json_object_get_string(json_object_array_get_idx(manual_values, i));
+        uint8_t address[16];
+        int family = inet_pton(AF_INET, raw, address) == 1 ? AF_INET : AF_INET6;
+        if (family == AF_INET6)
+          inet_pton(AF_INET6, raw, address);
+        if (family == AF_INET6 &&
+            !memcmp(address, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12)) {
+          memmove(address, address + 12, 4);
+          family = AF_INET;
+        }
+        char ip[INET6_ADDRSTRLEN];
+        inet_ntop(family, address, ip, sizeof(ip));
+        add_ip(normalized_manual, domain, ip);
+      }
+    }
+  }
+  normalize(normalized_manual);
+  m_add(c, "manual", normalized_manual);
+  const char *lists[] = {"exclusions", "disabled"};
+  for (size_t i = 0; i < 2; i++) {
+    J *a = m_get(c, lists[i]);
+    for (size_t n = 0; n < json_object_array_length(a); n++) {
+      if (!json_object_is_type(json_object_array_get_idx(a, n),
+                               json_type_string))
+        return m_error(m, "Домен должен быть строкой");
+      const char *s = json_object_get_string(json_object_array_get_idx(a, n));
+      char domain[256];
+      snprintf(domain, sizeof(domain), "%s", s);
+      if (!m_domain(domain))
+        return m_error(m, "Неверный домен исключения");
+      json_object_array_put_idx(a, n, json_object_new_string(domain));
+    }
+  }
+  J *disabled = m_get(c, "disabled_imported_groups");
+  if (json_object_array_length(disabled) > 2048)
+    return m_error(m, "Слишком много групп");
+  for (size_t i = 0; i < json_object_array_length(disabled); i++) {
+    if (!json_object_is_type(json_object_array_get_idx(disabled, i),
+                             json_type_string))
+      return m_error(m, "ID группы должен быть строкой");
+    const char *s =
+        json_object_get_string(json_object_array_get_idx(disabled, i));
+    if (strlen(s) != 37 || strncmp(s, "auto:", 5) ||
+        strspn(s + 5, "0123456789abcdef") != 32)
+      return m_error(m, "Неверная импортированная группа");
+  }
+  const char *maps[] = {"selected", "pinned"};
+  for (size_t index = 0; index < 2; index++) {
+    J *values = m_get(c, maps[index]);
+    json_object_object_foreach(values, key, value) {
+      char domain[256];
+      snprintf(domain, sizeof(domain), "%s", key);
+      if (!m_domain(domain) || strcmp(domain, key) ||
+          !json_object_is_type(value, json_type_string))
+        return m_error(m, "Неверное назначение источника или IP");
+      const char *text = json_object_get_string(value);
+      if (!index && !m_id(text))
+        return m_error(m, "Неверный ID выбранного источника");
+      if (index) {
+        uint8_t address[16];
+        if ((inet_pton(AF_INET, text, address) != 1 &&
+             inet_pton(AF_INET6, text, address) != 1) ||
+            (!m_bool(c, "allow_special") && !m_public(text)))
+          return m_error(m, "Неверный закреплённый IP");
+      }
+    }
+  }
+  return 0;
+}
+static void add_ip(J *table, const char *domain, const char *ip) {
+  J *a = m_get(table, domain);
+  if (!a) {
+    a = json_object_new_array();
+    m_add(table, domain, a);
+  }
+  if (!m_contains(a, ip))
+    json_object_array_add(a, json_object_new_string(ip));
+}
+static int value_compare(const void *a, const void *b) {
+  return strcmp(json_object_get_string(*(J *const *)a),
+                json_object_get_string(*(J *const *)b));
+}
+static void normalize(J *table) {
+  {
+    json_object_object_foreach(table, k, a) {
+      (void)k;
+      json_object_array_sort(a, value_compare);
+    }
+  }
+}
+static const char *section(const char *url, char *text) {
+  while (isspace((unsigned char)*text))
+    text++;
+  size_t n = strlen(text);
+  while (n && isspace((unsigned char)text[n - 1]))
+    text[--n] = 0;
+  if (!strncmp(text, "group:", 6)) {
+    text += 6;
+    while (isspace((unsigned char)*text))
+      text++;
+  } else if (strstr(url, "RussiaFancyLists")) {
+    if (strcmp(text, "Geoblock") && strcmp(text, "Loopback"))
+      return NULL;
+  } else if (!strstr(url, "ImMALWARE/dns.malw.link") || *text == '#' ||
+             !strncmp(text, "Последнее обновление:",
+                      sizeof("Последнее обновление:") - 1))
+    return NULL;
+  if (!*text || strlen(text) > 256)
+    return NULL;
+  size_t letters = 0;
+  for (const unsigned char *p = (const unsigned char *)text; *p; p++)
+    if ((*p & 0xc0) != 0x80)
+      letters++;
+  if (letters > 64)
+    return NULL;
+  char validated[1024];
+  if (m_lower_utf8(text, validated, sizeof(validated)))
+    return NULL;
+  for (char *p = text; *p; p++)
+    if ((unsigned char)*p < 32)
+      return NULL;
+  return text;
+}
+J *m_parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
+                 const char *url, J **sections) {
+  if (n > 64 << 20 || memchr(data, 0, n)) {
+    m_error(m, "Повреждён HOSTS");
+    return NULL;
+  }
+  char *text = malloc(n + 1);
+  if (!text)
+    return NULL;
+  memcpy(text, data, n);
+  text[n] = 0;
+  J *table = json_object_new_object(),
+    *meta = sections ? json_object_new_object() : NULL;
+  char current[257] = "";
+  size_t count = 0, line = 0;
+  char *save, *row = strtok_r(text, "\n", &save);
+  if (n >= 3 && !memcmp(text, "\xef\xbb\xbf", 3))
+    row += 3;
+  for (; row; row = strtok_r(NULL, "\n", &save)) {
+    line++;
+    while (isspace((unsigned char)*row))
+      row++;
+    if (*row == '#') {
+      if (meta) {
+        const char *s = section(url ? url : "", row + 1);
+        if (s)
+          snprintf(current, sizeof(current), "%s", s);
+      }
+      continue;
+    }
+    char *comment = strchr(row, '#');
+    if (comment)
+      *comment = 0;
+    char *state, *raw = strtok_r(row, " \t\r", &state);
+    if (!raw)
+      continue;
+    uint8_t numeric[16];
+    int family = inet_pton(AF_INET, raw, numeric) == 1 ? AF_INET : AF_INET6;
+    if (family == AF_INET6 && inet_pton(family, raw, numeric) != 1)
+      goto invalid;
+    char ip[INET6_ADDRSTRLEN];
+    inet_ntop(family, numeric, ip, sizeof(ip));
+    bool any = false;
+    while ((raw = strtok_r(NULL, " \t\r", &state))) {
+      any = true;
+      if (++count > 200001)
+        goto invalid;
+      char domain[256];
+      if (strlen(raw) >= sizeof(domain))
+        goto invalid;
+      strcpy(domain, raw);
+      if (!strcmp(domain, "localhost") || !strcmp(domain, "broadcasthost") ||
+          !strncmp(domain, "ip6-", 4) || strstr(domain, ".localhost"))
+        continue;
+      if (!m_domain(domain))
+        goto invalid;
+      if (!allow && !m_public(ip))
+        continue;
+      if (meta && !m_get(table, domain))
+        m_text(meta, domain, current);
+      add_ip(table, domain, ip);
+    }
+    if (!any)
+      goto invalid;
+  }
+  free(text);
+  normalize(table);
+  if (sections)
+    *sections = meta;
+  return table;
+invalid:
+  free(text);
+  json_object_put(table);
+  if (meta)
+    json_object_put(meta);
+  m_error(m, "Неверная строка HOSTS: %zu", line);
+  return NULL;
+}
+static bool covers(const char *pattern, const char *name) {
+  if (!strcmp(pattern, name))
+    return true;
+  size_t a = strlen(pattern), b = strlen(name);
+  return a > 2 && !strncmp(pattern, "*.", 2) && b > a - 2 &&
+         name[b - a + 1] == '.' && !strcmp(name + b - a + 2, pattern + 2);
+}
+static bool excluded(J *list, const char *name) {
+  for (size_t i = 0; i < json_object_array_length(list); i++)
+    if (covers(json_object_get_string(json_object_array_get_idx(list, i)),
+               name))
+      return true;
+  return false;
+}
+static bool same(J *a, J *b) { return json_object_equal(a, b); }
+J *m_compare(J *old, J *now) {
+  J *d = json_object_new_object(), *added = json_object_new_array(),
+    *changed = json_object_new_array(), *removed = json_object_new_array();
+  size_t n;
+  char **keys = m_keys(now, &n);
+  for (size_t i = 0; i < n; i++) {
+    J *a = m_get(old, keys[i]);
+    if (!a)
+      json_object_array_add(added, json_object_new_string(keys[i]));
+    else if (!same(a, m_get(now, keys[i])))
+      json_object_array_add(changed, json_object_new_string(keys[i]));
+  }
+  free(keys);
+  keys = m_keys(old, &n);
+  for (size_t i = 0; i < n; i++)
+    if (!m_get(now, keys[i]))
+      json_object_array_add(removed, json_object_new_string(keys[i]));
+  free(keys);
+  m_num(d, "added_count", json_object_array_length(added));
+  m_num(d, "changed_count", json_object_array_length(changed));
+  m_num(d, "removed_count", json_object_array_length(removed));
+  m_flag(d, "suspicious",
+         n >= 10 && ((size_t)json_object_object_length(now) * 100 < n * 70 ||
+                     json_object_array_length(changed) * 100 > n * 50));
+  m_add(d, "added", added);
+  m_add(d, "changed", changed);
+  m_add(d, "removed", removed);
+  return d;
+}
+void m_preview_free(struct preview *p) {
+  J *objects[] = {p->entries, p->owners,     p->conflicts, p->assignments,
+                  p->groups,  p->exclusions, p->diff};
+  for (size_t i = 0; i < 7; i++)
+    if (objects[i])
+      json_object_put(objects[i]);
+  free(p->hosts.data);
+  memset(p, 0, sizeof(*p));
+}
+J *m_preview_json(struct preview *p) {
+  J *v = json_object_new_object();
+  m_text(v, "hash", p->hash);
+  m_add(v, "diff", m_copy(p->diff));
+  return v;
+}
+static int source_order(const void *a, const void *b) {
+  J *x = *(J *const *)a, *y = *(J *const *)b;
+  int64_t diff = m_int(x, "priority") - m_int(y, "priority");
+  return diff < 0 ? -1 : diff > 0 ? 1 : strcmp(m_str(x, "id"), m_str(y, "id"));
+}
+int m_preview(struct manager *m, struct preview *p) {
+  memset(p, 0, sizeof(*p));
+  p->entries = json_object_new_object();
+  p->owners = json_object_new_object();
+  p->conflicts = json_object_new_object();
+  p->assignments = m_copy(m_get(m->config, "rule_groups"));
+  p->groups = json_object_new_array();
+  p->exclusions = m_copy(m_get(m->config, "exclusions"));
+  J *variants = json_object_new_object(), *sections = json_object_new_object(),
+    *source_names = json_object_new_object(),
+    *group_map = json_object_new_object(),
+    *sources = m_get(m->config, "sources");
+  size_t count = json_object_array_length(sources);
+  J *ordered[32];
+  for (size_t i = 0; i < count; i++)
+    ordered[i] = json_object_array_get_idx(sources, i);
+  qsort(ordered, count, sizeof(*ordered), source_order);
+  int result = -1;
+  for (size_t i = 0; i < count; i++) {
+    J *s = ordered[i];
+    if (!m_bool(s, "enabled"))
+      continue;
+    const char *id = m_str(s, "id"), *url = m_str(s, "url");
+    J *st = m_get(m_get(m->state, "sources"), id);
+    if (strcmp(m_str(st, "url"), url)) {
+      m_error(m, "%s: сначала загрузите источник после смены URL",
+              m_str(s, "name"));
+      goto done;
+    }
+    const char *hash = m_str(st, "sha256");
+    if (strlen(hash) != 64 || strspn(hash, "0123456789abcdef") != 64) {
+      m_error(m, "%s: нет рабочей версии", m_str(s, "name"));
+      goto done;
+    }
+    char path[4096], rel[96];
+    snprintf(rel, sizeof(rel), "cache/%s.hosts", hash);
+    m_path(m, path, rel);
+    size_t n;
+    char *data = m_read(path, 8 << 20, &n);
+    char actual[65];
+    if (data)
+      m_hash(data, n, actual);
+    if (!data || strcmp(hash, actual)) {
+      free(data);
+      m_error(m, "Повреждён кэш источника");
+      goto done;
+    }
+    J *meta = NULL,
+      *table = m_parse_hosts(m, data, n, m_bool(m->config, "allow_special"),
+                             url, m_bool(s, "import_groups") ? &meta : NULL);
+    free(data);
+    if (!table)
+      goto done;
+    if (meta) {
+      m_add(sections, id, meta);
+      m_text(source_names, id, m_str(s, "name"));
+    }
+    {
+      json_object_object_foreach(table, domain, ips) {
+        J *vs = m_get(variants, domain);
+        if (!vs) {
+          vs = json_object_new_array();
+          m_add(variants, domain, vs);
+        }
+        J *choice = json_object_new_object();
+        m_text(choice, "source", id);
+        m_add(choice, "ips", m_copy(ips));
+        json_object_array_add(vs, choice);
+      }
+    }
+    json_object_put(table);
+  }
+  {
+    json_object_object_foreach(variants, domain, vs) {
+      J *choice = json_object_array_get_idx(vs, 0);
+      const char *selected = m_str(m_get(m->config, "selected"), domain);
+      for (size_t i = 0; i < json_object_array_length(vs); i++) {
+        J *v = json_object_array_get_idx(vs, i);
+        if (!strcmp(m_str(v, "source"), selected))
+          choice = v;
+      }
+      m_add(p->entries, domain, m_copy(m_get(choice, "ips")));
+      m_text(p->owners, domain, m_str(choice, "source"));
+      if (json_object_array_length(vs) > 1)
+        m_add(p->conflicts, domain, m_copy(vs));
+    }
+  }
+  J *manual = m_get(m->config, "manual");
+  {
+    json_object_object_foreach(manual, domain, ips) {
+      m_add(p->entries, domain, m_copy(ips));
+      m_text(p->owners, domain, "manual");
+    }
+  }
+  J *disabled = m_get(m->config, "disabled");
+  for (size_t i = 0; i < json_object_array_length(disabled); i++)
+    json_object_array_add(p->exclusions,
+                          m_copy(json_object_array_get_idx(disabled, i)));
+  J *groups = m_get(m->config, "groups"),
+    *group_enabled = json_object_new_object();
+  for (size_t i = 0; i < json_object_array_length(groups); i++) {
+    J *g = json_object_array_get_idx(groups, i);
+    m_flag(group_enabled, m_str(g, "id"), m_bool(g, "enabled"));
+  }
+  {
+    json_object_object_foreach(p->assignments, assigned_domain,
+                               assigned_value) {
+      J *enabled = m_get(group_enabled, json_object_get_string(assigned_value));
+      if (enabled && !json_object_get_boolean(enabled))
+        json_object_array_add(p->exclusions,
+                              json_object_new_string(assigned_domain));
+    }
+  }
+  size_t length;
+  char **keys = m_keys(p->entries, &length);
+  for (size_t i = 0; i < length; i++)
+    if (excluded(p->exclusions, keys[i])) {
+      char name[256];
+      snprintf(name, sizeof(name), "%s", keys[i]);
+      json_object_object_del(p->entries, name);
+      json_object_object_del(p->owners, name);
+    }
+  free(keys);
+  keys = m_keys(p->entries, &length);
+  J *group_counts = json_object_new_object();
+  for (size_t i = 0; i < length; i++) {
+    const char *domain = keys[i], *owner = m_str(p->owners, domain),
+               *assigned = m_str(p->assignments, domain);
+    J *meta = m_get(sections, owner);
+    if (!*assigned && meta) {
+      const char *name = m_str(meta, domain);
+      char lower[1024];
+      if (m_lower_utf8(name, lower, sizeof(lower))) {
+        free(keys);
+        m_error(m, "Неверное имя группы");
+        goto done;
+      }
+      struct buffer seed = {0};
+      m_buffer(&seed, owner, strlen(owner) + 1);
+      m_buffer(&seed, lower, strlen(lower));
+      char hash[65], id[38];
+      m_hash(seed.data, seed.size, hash);
+      free(seed.data);
+      snprintf(id, sizeof(id), "auto:%.32s", hash);
+      J *g = m_get(group_map, id);
+      if (!g) {
+        if (m_int(group_counts, owner) >= 64) {
+          json_object_put(group_counts);
+          json_object_put(group_enabled);
+          free(keys);
+          m_error(m, "Не более 64 групп в одном источнике");
+          goto done;
+        }
+        m_num(group_counts, owner, m_int(group_counts, owner) + 1);
+        g = json_object_new_object();
+        m_text(g, "id", id);
+        m_text(g, "name", *name ? name : "Без категории");
+        m_text(g, "source", m_str(source_names, owner));
+        m_flag(g, "enabled",
+               !m_contains(m_get(m->config, "disabled_imported_groups"), id));
+        m_add(g, "sample", json_object_new_array());
+        m_add(group_map, id, g);
+        json_object_array_add(p->groups, json_object_get(g));
+      }
+      m_num(g, "count", m_int(g, "count") + 1);
+      J *sample = m_get(g, "sample");
+      if (json_object_array_length(sample) < 8)
+        json_object_array_add(sample, json_object_new_string(domain));
+      m_text(p->assignments, domain, id);
+      assigned = m_str(p->assignments, domain);
+      m_flag(group_enabled, id, m_bool(g, "enabled"));
+    }
+    J *enabled = m_get(group_enabled, assigned);
+    if (enabled && !json_object_get_boolean(enabled))
+      json_object_array_add(p->exclusions, json_object_new_string(domain));
+  }
+  free(keys);
+  json_object_put(group_counts);
+  json_object_put(group_enabled);
+  keys = m_keys(p->entries, &length);
+  for (size_t i = 0; i < length; i++) {
+    char domain[256];
+    snprintf(domain, sizeof(domain), "%s", keys[i]);
+    if (excluded(p->exclusions, domain)) {
+      json_object_object_del(p->entries, domain);
+      json_object_object_del(p->owners, domain);
+      continue;
+    }
+    const char *pinned = m_str(m_get(m->config, "pinned"), domain);
+    if (!*pinned && m_bool(m->config, "auto_select_ip"))
+      pinned = m_str(m_get(m->state, "selections"), domain);
+    if (*pinned) {
+      J *ips = m_get(p->entries, domain);
+      if (m_contains(ips, pinned)) {
+        J *one = json_object_new_array();
+        json_object_array_add(one, json_object_new_string(pinned));
+        m_add(p->entries, domain, one);
+      } else if (*m_str(m_get(m->config, "pinned"), domain)) {
+        free(keys);
+        m_error(m, "Закреплённый IP отсутствует у выбранного источника");
+        goto done;
+      }
+    }
+  }
+  free(keys);
+  if (json_object_object_length(p->entries) > 200000) {
+    m_error(m, "Больше 200 000 доменов");
+    goto done;
+  }
+  /* Match the deterministic snapshot format, with metadata before HOSTS rows.
+   */
+  struct buffer metadata = {0};
+  J *lines = json_object_new_array();
+  {
+    json_object_object_foreach(p->owners, domain, v) {
+      struct buffer line = {0};
+      m_printf(&line, "# smartdns-owner %s %s", domain,
+               json_object_get_string(v));
+      json_object_array_add(lines, json_object_new_string(line.data));
+      free(line.data);
+    }
+  }
+  {
+    json_object_object_foreach(p->assignments, domain, v) {
+      struct buffer line = {0};
+      m_printf(&line, "# smartdns-group %s %s", domain,
+               json_object_get_string(v));
+      json_object_array_add(lines, json_object_new_string(line.data));
+      free(line.data);
+    }
+  }
+  json_object_array_sort(lines, value_compare);
+  for (size_t i = 0; i < json_object_array_length(lines); i++)
+    m_printf(&metadata, "%s\n",
+             json_object_get_string(json_object_array_get_idx(lines, i)));
+  json_object_put(lines);
+  if (!metadata.size)
+    m_buffer(&metadata, "\n", 1);
+  m_buffer(&p->hosts, metadata.data, metadata.size);
+  free(metadata.data);
+  m_printf(&p->hosts, "# SmartDNS Manager; generated, do not edit\n");
+  J *hosts_enabled = m_get(m->config, "hosts_enabled");
+  bool local_disabled = hosts_enabled && !json_object_get_boolean(hosts_enabled);
+  if (local_disabled) {
+    m_printf(&p->hosts, "# smartdns-disable-local\n");
+    for (size_t i = 0; i < json_object_array_length(groups); i++) {
+      J *group = json_object_array_get_idx(groups, i);
+      const char *url = m_str(group, "dns");
+      if (m_bool(group, "enabled") && *url)
+        m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", m_str(group, "id"), url);
+    }
+  }
+  json_object_array_sort(p->exclusions, value_compare);
+  for (size_t i = 0; i < json_object_array_length(p->exclusions); i++)
+    m_printf(
+        &p->hosts, "# smartdns-exclude %s\n",
+        json_object_get_string(json_object_array_get_idx(p->exclusions, i)));
+  keys = m_keys(p->entries, &length);
+  for (size_t i = 0; i < length; i++) {
+    J *ips = m_get(p->entries, keys[i]);
+    json_object_array_sort(ips, value_compare);
+    for (size_t j = 0; j < json_object_array_length(ips); j++)
+      m_printf(&p->hosts, "%s %s\n",
+               json_object_get_string(json_object_array_get_idx(ips, j)),
+               keys[i]);
+  }
+  free(keys);
+  char seal[65];
+  m_hash(p->hosts.data, p->hosts.size, seal);
+  m_printf(&p->hosts, "1.0.0.1 %.32s.snapshot.smartdns.example.com\n", seal);
+  m_hash(p->hosts.data, p->hosts.size, p->hash);
+  char path[4096];
+  m_path(m, path, "active.hosts");
+  size_t old_size = 0;
+  char *old_data = m_read(path, 64 << 20, &old_size);
+  J *old =
+      m_parse_hosts(m, old_data ? old_data : "", old_size, true, NULL, NULL);
+  free(old_data);
+  if (!old)
+    goto done;
+  keys = m_keys(old, &length);
+  for (size_t i = 0; i < length; i++)
+    if (dns_service_marker(keys[i]))
+      json_object_object_del(old, keys[i]);
+  free(keys);
+  p->diff = m_compare(old, p->entries);
+  m_flag(p->diff, "hosts_enabled", !local_disabled);
+  json_object_put(old);
+  result = 0;
+done:
+  json_object_put(variants);
+  json_object_put(sections);
+  json_object_put(source_names);
+  json_object_put(group_map);
+  if (result)
+    m_preview_free(p);
+  return result;
+}

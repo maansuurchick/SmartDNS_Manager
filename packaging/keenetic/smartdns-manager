@@ -1,0 +1,34 @@
+#!/bin/sh
+# SmartDNS Manager: PID-scoped service; never match the installer CLI.
+PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PID=/opt/var/run/smartdns-manager.pid
+alive() {
+ [ -f "$PID" ] || return 1
+ read -r pid < "$PID"
+ case "$pid" in ''|*[!0-9]*) return 1;; esac
+ [ -r "/proc/$pid/cmdline" ] || return 1
+ args=$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+ case "$args" in '/opt/sbin/smartdns-manager serve '*) return 0;; *) return 1;; esac
+}
+start() {
+ alive && return 0
+ mkdir -p /opt/var/run /opt/var/log
+ (trap '' HUP; exec /opt/sbin/smartdns-manager serve --data /opt/etc/smartdns-manager --dns-config /opt/etc/smartdns.conf --dns-init /opt/etc/init.d/S56smartdns-dns) > /opt/var/log/smartdns-manager.log 2>&1 < /dev/null &
+ echo $! > "$PID"
+ sleep 1
+ if alive; then return 0; fi
+ echo "SmartDNS service failed to start; recent log:" >&2
+ tail -n 20 /opt/var/log/smartdns-manager.log >&2
+ return 1
+}
+stop() {
+ if alive; then
+  kill -TERM "$pid" || return 1
+  n=0
+  while alive && [ "$n" -lt 45 ]; do sleep 1; n=$((n+1)); done
+  alive && return 1
+ fi
+ rm -f "$PID"
+ return 0
+}
+case "${1:-}" in start) start;; stop) stop;; restart) stop && start;; status|check) alive;; *) exit 2;; esac

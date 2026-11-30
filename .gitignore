@@ -1,0 +1,9 @@
+/dist/
+/dist-v*/
+/work/
+/output/
+/.playwright-cli/
+/.agents/
+__pycache__/
+*.py[cod]
+*.exe

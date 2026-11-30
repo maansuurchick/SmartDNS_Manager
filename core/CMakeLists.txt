@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.16)
+project(smartdns_core VERSION 0.7.2 LANGUAGES C)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+add_compile_definitions(_POSIX_C_SOURCE=200809L)
+add_compile_definitions(SMARTDNS_VERSION="${PROJECT_VERSION}")
+add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/builtin_hosts.c
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-certs.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../packaging/seed/russiafancy.hosts
+            ${CMAKE_CURRENT_BINARY_DIR}/builtin_hosts.c smartdns_builtin_hosts
+    DEPENDS ../packaging/seed/russiafancy.hosts ../scripts/embed-certs.py)
+add_library(smartdns_wire src/wire.c src/hosts.c src/cache.c ${CMAKE_CURRENT_BINARY_DIR}/builtin_hosts.c)
+target_include_directories(smartdns_wire PUBLIC include)
+find_package(PkgConfig REQUIRED)
+find_package(OpenSSL 3.5 REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-certs.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/certs/roots.pem ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c
+    DEPENDS certs/roots.pem ../scripts/embed-certs.py)
+pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2 libngtcp2_crypto_ossl)
+pkg_check_modules(JSON REQUIRED IMPORTED_TARGET json-c>=0.19)
+add_library(smartdns_telemetry src/telemetry.c)
+target_link_libraries(smartdns_telemetry PUBLIC smartdns_wire PkgConfig::JSON)
+add_library(smartdns_transport src/transport.c src/quic.c ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c)
+target_link_libraries(smartdns_transport PUBLIC smartdns_wire PkgConfig::QUIC OpenSSL::SSL OpenSSL::Crypto)
+add_executable(smartdns-core src/main.c)
+target_link_libraries(smartdns-core PRIVATE smartdns_transport smartdns_telemetry)
+find_package(Threads REQUIRED)
+file(GLOB MANAGER_ASSET_INPUTS CONFIGURE_DEPENDS ../manager/web/*)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-assets.py
+            ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c ${PROJECT_VERSION}
+    DEPENDS ${MANAGER_ASSET_INPUTS} ../manager/default.json ../scripts/embed-assets.py)
+target_sources(smartdns-core PRIVATE ../manager/src/util.c ../manager/src/rules.c
+    ../manager/src/net.c ../manager/src/operations.c ../manager/src/api.c
+    ../manager/src/routes.c ../manager/src/server.c ../manager/src/install.c ../manager/src/tasks.c ../manager/src/dns_restore.c
+    ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c)
+target_include_directories(smartdns-core PRIVATE ../manager/include)
+target_link_libraries(smartdns-core PRIVATE Threads::Threads)
+enable_testing()
+add_executable(test_core tests/test_core.c)
+target_compile_options(test_core PRIVATE -UNDEBUG)
+target_link_libraries(test_core PRIVATE smartdns_wire)
+add_test(NAME wire_hosts COMMAND test_core)
+add_executable(test_telemetry_memory tests/test_telemetry_memory.c)
+target_link_libraries(test_telemetry_memory PRIVATE smartdns_telemetry)
+add_test(NAME telemetry_memory COMMAND test_telemetry_memory)
+set_tests_properties(telemetry_memory PROPERTIES ENVIRONMENT "ASAN_OPTIONS=quarantine_size_mb=0:thread_local_quarantine_size_kb=0")
+add_executable(test_dns_restore tests/test_dns_restore.c ../manager/src/dns_restore.c)
+target_include_directories(test_dns_restore PRIVATE ../manager/include)
+target_compile_options(test_dns_restore PRIVATE -UNDEBUG)
+target_link_libraries(test_dns_restore PRIVATE smartdns_transport smartdns_telemetry)
+add_test(NAME dns_restore COMMAND test_dns_restore)
+add_executable(test_install_flow tests/test_install_flow.c ../manager/src/util.c ../manager/src/dns_restore.c)
+target_include_directories(test_install_flow PRIVATE ../manager/include)
+target_compile_options(test_install_flow PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+target_link_options(test_install_flow PRIVATE -Wl,--gc-sections)
+target_link_libraries(test_install_flow PRIVATE smartdns_transport smartdns_telemetry Threads::Threads)
+add_test(NAME install_flow COMMAND test_install_flow)

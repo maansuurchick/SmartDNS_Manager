@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.png binary
+*.pem -text
+*.patch -text whitespace=-space-before-tab

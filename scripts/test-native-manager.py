@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Black-box verification of the C11 panel, rules, snapshots and independent DNS."""
+import argparse,base64,concurrent.futures,copy,gzip,hashlib,io,json,os,pathlib,re,shlex,socket,struct,subprocess,tarfile,tempfile,time,urllib.error,urllib.request
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+VERSION=re.search(r'project\(smartdns_core VERSION ([0-9.]+)',(ROOT/'core/CMakeLists.txt').read_text()).group(1)
+p=argparse.ArgumentParser();p.add_argument('--binary',default='work/build/amd64/smartdns-core');a=p.parse_args();BINARY=str((ROOT/a.binary).resolve());ENV=os.environ.copy();OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def port():
+ s=socket.socket();s.bind(('127.0.0.1',0));n=s.getsockname()[1];s.close();return n
+def request(base,path,method='GET',data=None,raw=False,expected=200):
+ body=data if isinstance(data,bytes) else None if data is None else json.dumps(data).encode()
+ req=urllib.request.Request(base+path,data=body,method=method,headers={'Content-Type':'application/json'})
+ try:r=OPENER.open(req,timeout=45)
+ except urllib.error.HTTPError as e:r=e
+ with r:
+  b=r.read();assert r.status==expected,(path,r.status,b[:700]);return b if raw else json.loads(b)
+def query(address,name,kind=1):
+ q=struct.pack('!6H',123,0x100,1,0,0,0)+b''.join(bytes([len(x)])+x.encode() for x in name.split('.'))+b'\0'+struct.pack('!HH',kind,1)
+ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:s.settimeout(3);s.sendto(q,address);r=s.recv(65535)
+ return r
+with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
+ d=pathlib.Path(directory);data=d/'data';conf=d/'dns.conf';pid=d/'dns.pid';init=d/'service';dns_port,web_port=port(),port();base=f'http://127.0.0.1:{web_port}'
+ subprocess.run([BINARY,'init','--data',str(data)],env=ENV,check=True)
+ cfg=json.loads((data/'config.json').read_text());cfg['auto_update']=False;(data/'config.json').write_text(json.dumps(cfg))
+ conf.write_text(f'listen 127.0.0.1:{dns_port}\nhosts {data}/active.hosts\nupstream https://127.0.0.1:9/dns-query\ncache_size 256\n')
+ init.write_text('#!/bin/sh\ncase "$1" in\nstart) '+shlex.quote(BINARY)+' dns -c '+shlex.quote(str(conf))+' > '+shlex.quote(str(d/'dns-restarts.log'))+' 2>&1 < /dev/null & echo $! > '+shlex.quote(str(pid))+'; sleep 1;;\nstop) if [ -f '+shlex.quote(str(pid))+' ]; then kill -TERM "$(cat '+shlex.quote(str(pid))+')" 2>/dev/null || true; sleep 1; fi;;\nrestart) "$0" stop; "$0" start;;\nesac\n');init.chmod(0o755)
+ logs=[];children=[]
+ def launch(mode,*args):
+  log=(d/(mode+'-'+str(len(logs))+'.log')).open('w+');logs.append(log);child=subprocess.Popen([BINARY,mode,*map(str,args)],env=ENV,stdout=log,stderr=subprocess.STDOUT);children.append(child);return child
+ core=launch('dns','-c',conf);pid.write_text(str(core.pid));panel=launch('serve','--data',data,'--dns-config',conf,'--dns-init',init,'--listen',f'127.0.0.1:{web_port}')
+ try:
+  for attempt in range(200):
+   try:
+    status=request(base,'/api/status')
+    if status.get('dns_ok') and status.get('dns_running'):break
+   except OSError:pass
+   time.sleep(.05)
+  else:raise AssertionError('panel not ready')
+  assert status['dns_ok'] and status['dns_running'] and status['version']==VERSION,status
+  assert b'{{MANAGER_VERSION}}' not in request(base,'/',raw=True)
+  for asset in ['app.js','observe.js','style.css','diagnostics.css','dashboard.css']:assert len(request(base,'/'+asset,raw=True))>100
+  cfg=request(base,'/api/config');original=copy.deepcopy(cfg)
+  assert cfg['query_log_enabled'] is False
+  assert cfg['hosts_enabled'] is False and not any(s['enabled'] for s in cfg['sources'])
+  active=(data/'active.hosts').read_text()
+  assert '# smartdns-disable-local\n' in active
+  assert all(line.startswith('#') or not line or line.endswith('.snapshot.smartdns.example.com') for line in active.splitlines())
+  request(base,'/api/config','PUT',b'{} {}',expected=400)
+  bad=copy.deepcopy(cfg);bad['sources'][0]['url']='http://example.com/list';request(base,'/api/config','PUT',bad,expected=400)
+  for field,value in [('manual',{'null.test':[None]}),('exclusions',[None]),('disabled_imported_groups',[None])]:
+   invalid=copy.deepcopy(cfg);invalid[field]=value;request(base,'/api/config','PUT',invalid,expected=400)
+  source='# group: Games\n1.1.1.1 dual.test\n2606:4700:4700::1111 dual.test\n# group: Сервисы\n9.9.9.9 other.test\n1.1.1.1 ПРИМЕР.РФ\n'
+  request(base,'/api/action','POST',{'action':'import','id':'localtest','content':source})
+  request(base,'/api/action','POST',{'action':'import','id':'bad','content':'bad-address x.test'},expected=400)
+  for s in cfg['sources']:s['enabled']=False
+  cfg['sources'].append(dict(id='localtest',name='Local source',description='',url='local:localtest',format='hosts',enabled=True,priority=10,interval_hours=6,import_groups=True))
+  cfg['hosts_enabled']=True;cfg['manual']['MANUAL.TEST']=['8.8.8.8'];request(base,'/api/config','PUT',cfg)
+  request(base,'/api/action','POST',{'action':'update','id':'localtest','force':True})
+  records=request(base,'/api/records');assert records['total']==4,records
+  groups=request(base,'/api/imported-groups');assert sorted(g['name'] for g in groups)==['Games','Сервисы'],groups
+  gid='auto:'+hashlib.sha256(b'localtest\0games').hexdigest()[:32];assert next(g for g in groups if g['name']=='Games')['id']==gid
+  preview=request(base,'/api/action','POST',{'action':'preview'});request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
+  assert query(('127.0.0.1',dns_port),'dual.test')[-4:]==socket.inet_aton('1.1.1.1')
+  assert query(('127.0.0.1',dns_port),'xn--e1afmkfd.xn--p1ai')[-4:]==socket.inet_aton('1.1.1.1')
+  assert query(('127.0.0.1',dns_port),'dual.test',28)[-16:]==socket.inet_pton(socket.AF_INET6,'2606:4700:4700::1111')
+  trace=request(base,'/api/explain','POST',{'domain':'dual.test','type':'A'});assert trace['path']=='hosts' and trace['group']==gid and trace['source']=='localtest',trace
+  trace=request(base,'/api/explain','POST',{'domain':'ПРИМЕР.РФ','type':'A'});assert trace['path']=='hosts' and trace['answers']==['1.1.1.1'],trace
+  runtime=request(base,'/api/runtime?limit=10');assert runtime['manager_resources']['available'] and runtime['dns_resources']['available'],runtime
+  assert runtime['logging'] is False and runtime['retained']==0 and runtime['total']>0,runtime
+  request(base,'/api/journal','POST',{'enabled':True})
+  query(('127.0.0.1',dns_port),'manual.test')
+  journal=request(base,'/api/runtime?limit=10')
+  assert journal['logging'] is True and journal['retained']>0,journal
+  routing=copy.deepcopy(request(base,'/api/config'))
+  routing['groups'].append({'id':'dedicated','name':'Dedicated','enabled':True,'dns':'https://127.0.0.1:8/dns-query'})
+  routing['rule_groups']['manual.test']='dedicated'
+  invalid=copy.deepcopy(routing)
+  invalid['groups'][-1]['dns']='udp://127.0.0.1'
+  request(base,'/api/config','PUT',invalid,expected=400)
+  for hosts_enabled in (False,True):
+   routing['hosts_enabled']=hosts_enabled
+   request(base,'/api/config','PUT',routing)
+   pending=request(base,'/api/action','POST',{'action':'preview'})
+   assert pending['diff']['hosts_enabled'] is hosts_enabled,pending
+   request(base,'/api/action','POST',{'action':'apply','hash':pending['hash']})
+   trace=request(base,'/api/explain','POST',{'domain':'manual.test','type':'A'})
+   if hosts_enabled:
+    assert trace['path']=='hosts' and trace['answers']==['8.8.8.8'],trace
+   else:
+    assert trace['path']=='group' and trace['rcode']=='SERVFAIL' and trace['group']=='dedicated',trace
+    assert trace['upstream']=='https://127.0.0.1:8/dns-query',trace
+  backups=request(base,'/api/backups');assert backups
+  snapshot=request(base,'/api/action','POST',{'action':'backup'})
+  assert snapshot['config']['query_log_enabled'] is True,snapshot['config']['query_log_enabled']
+  request(base,'/api/journal','POST',{'enabled':False})
+  archive=request(base,'/api/export?kind=archive',raw=True)
+  with tarfile.open(fileobj=io.BytesIO(archive),mode='r:gz') as tar:assert set(tar.getnames())=={'snapshot.json','config.json','active.hosts'}
+  cfg=request(base,'/api/config');cfg['disabled_imported_groups']=[gid];request(base,'/api/config','PUT',cfg)
+  preview=request(base,'/api/action','POST',{'action':'preview'});request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
+  trace=request(base,'/api/explain','POST',{'domain':'dual.test','type':'A'});assert trace['path']!='hosts',trace
+  broken=copy.deepcopy(snapshot);broken['hosts']=base64.b64encode(b'1.1.1.1 unsealed.test\n').decode();request(base,'/api/action','POST',{'action':'restore-upload','snapshot':broken},expected=400)
+  request(base,'/api/action','POST',{'action':'restore-upload','snapshot':snapshot})
+  assert request(base,'/api/runtime?summary=1')['logging'] is True
+  assert query(('127.0.0.1',dns_port),'dual.test')[-4:]==socket.inet_aton('1.1.1.1')
+  profile=request(base,'/api/dns-profile');bad=copy.deepcopy(profile);bad['upstreams']=['https://127.0.0.1:9/dns-query'];request(base,'/api/dns-profile','PUT',bad,expected=400);assert request(base,'/api/dns-profile')==profile
+  request(base,'/api/journal','POST',{'enabled':False,'clear':True});request(base,'/api/cache','POST',{})
+  request(base,'/api/action','POST',{'action':'engine','command':'stop'});assert request(base,'/api/status')['dns_running'] is False
+  request(base,'/api/action','POST',{'action':'engine','command':'start'});assert request(base,'/api/status')['dns_ok']
+  assert request(base,'/api/runtime?summary=1')['logging'] is False
+  with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(lambda _:request(base,'/api/records'),range(12)))
+  panel.terminate();assert panel.wait(timeout=20)==0
+  assert query(('127.0.0.1',dns_port),'manual.test')[-4:]==socket.inet_aton('8.8.8.8')
+  # Every source, import and active snapshot remains available across a panel restart.
+  panel=launch('serve','--data',data,'--dns-config',conf,'--dns-init',init,'--listen',f'127.0.0.1:{web_port}');time.sleep(.2)
+  assert request(base,'/api/records')['total']==4
+  print('C11 panel: assets, subscriptions, groups, IPv4/IPv6, diagnostics, snapshots, rollback guards, service controls, restart and independent DNS passed',flush=True)
+ finally:
+  for child in children:
+   if child.poll() is None:child.terminate()
+  for child in children:
+   try:child.wait(timeout=20)
+   except subprocess.TimeoutExpired:child.kill();child.wait()
+  if pid.exists():
+   try:os.kill(int(pid.read_text()),15)
+   except ProcessLookupError:pass
+  for log in logs:
+   log.seek(0);text=log.read();log.close();assert 'Sanitizer' not in text and 'runtime error:' not in text,text

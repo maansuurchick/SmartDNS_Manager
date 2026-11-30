@@ -1,0 +1,734 @@
+/* SPDX-License-Identifier: MIT */
+#include "manager.h"
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+extern const unsigned char smartdns_builtin_hosts[];
+extern const size_t smartdns_builtin_hosts_size;
+static void reply(struct manager *m, struct response *r, J *data, bool error) {
+  J *out = data;
+  if (error) {
+    r->status = 400;
+    out = json_object_new_object();
+    m_text(out, "error", *m->error ? m->error : "Операция не выполнена");
+    m_add(out, "data", data);
+  }
+  const char *s = json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN);
+  m_buffer(&r->body, s ? s : "null", s ? strlen(s) : 4);
+  if (out)
+    json_object_put(out);
+  r->type = "application/json; charset=utf-8";
+}
+static void refresh_counts(struct manager *m) {
+  char path[4096];
+  m_path(m, path, "active.hosts");
+  struct stat st;
+  if (stat(path, &st))
+    return;
+  if (m->view_inode == st.st_ino && m->view_size == st.st_size &&
+      m->view_time == st.st_mtime)
+    return;
+  if (m->resident) {
+    struct response result = {0};
+    int error = m_remote_task(m, "GET", "/api/counts", NULL, &result);
+    J *counts = !error && result.status == 200 && result.body.data
+                    ? json_tokener_parse(result.body.data)
+                    : NULL;
+    free(result.body.data);
+    if (!counts)
+      return;
+    m->domains = (size_t)m_int(counts, "domains");
+    m->wildcards = (size_t)m_int(counts, "wildcards");
+    m->ips = (size_t)m_int(counts, "ips");
+    snprintf(m->marker, sizeof(m->marker), "%s", m_str(counts, "marker"));
+    json_object_put(counts);
+    m->view_inode = st.st_ino;
+    m->view_size = st.st_size;
+    m->view_time = st.st_mtime;
+    return;
+  }
+  size_t n;
+  char *data = m_read(path, 64 << 20, &n);
+  if (!data)
+    return;
+  J *table = m_parse_hosts(m, data, n, true, NULL, NULL);
+  free(data);
+  if (!table)
+    return;
+  J *ips = json_object_new_object();
+  m->domains = m->wildcards = 0;
+  m->marker[0] = 0;
+  {
+    json_object_object_foreach(table, k, v) {
+      if (dns_service_marker(k)) {
+        snprintf(m->marker, sizeof(m->marker), "%s", k);
+        continue;
+      }
+      m->domains++;
+      if (!strncmp(k, "*.", 2))
+        m->wildcards++;
+      for (size_t i = 0; i < json_object_array_length(v); i++)
+        m_flag(ips, json_object_get_string(json_object_array_get_idx(v, i)),
+               true);
+    }
+  }
+  m->ips = json_object_object_length(ips);
+  json_object_put(ips);
+  json_object_put(table);
+  m->view_inode = st.st_ino;
+  m->view_size = st.st_size;
+  m->view_time = st.st_mtime;
+}
+static J *status(struct manager *m) {
+  refresh_counts(m);
+  J *v = json_object_new_object();
+  m_text(v, "version", SMARTDNS_VERSION);
+  m_text(v, "engine_version", SMARTDNS_VERSION);
+  m_text(v, "manager", "работает");
+  m_text(v, "platform", m->platform);
+#if defined(__aarch64__)
+  m_text(v, "architecture", "arm64");
+#elif defined(__arm__)
+  m_text(v, "architecture", "armv7");
+#elif defined(__mips__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  m_text(v, "architecture", "mipsle");
+#elif defined(__mips__)
+  m_text(v, "architecture", "mips");
+#else
+  m_text(v, "architecture", "amd64");
+#endif
+  m_add(v, "state", m_copy(m->state));
+  m_num(v, "domains", m->domains);
+  m_num(v, "wildcards", m->wildcards);
+  m_num(v, "ips", m->ips);
+  m_num(v, "sources", json_object_array_length(m_get(m->config, "sources")));
+  m_flag(v, "auto_update", m_bool(m->config, "auto_update"));
+  const char *next = "";
+  J *sources = m_get(m->config, "sources");
+  for (size_t i = 0; i < json_object_array_length(sources); i++) {
+    J *s = json_object_array_get_idx(sources, i);
+    if (!m_bool(s, "enabled"))
+      continue;
+    const char *time =
+        m_str(m_get(m_get(m->state, "sources"), m_str(s, "id")), "next");
+    if (!*next || strcmp(time, next) < 0)
+      next = time;
+  }
+  m_text(v, "next_update", *next ? next : "0001-01-01T00:00:00Z");
+  J *profile = m_profile(m);
+  if (profile) {
+    m_text(v, "dns_profile", m_str(profile, "mode"));
+    if (!strcmp(m_str(profile, "mode"), "gateway")) {
+      J *a = json_object_new_array();
+      json_object_array_add(a,
+                            json_object_new_string(m_str(profile, "endpoint")));
+      m_add(v, "upstreams", a);
+    } else
+      m_add(v, "upstreams", m_copy(m_get(profile, "upstreams")));
+    json_object_put(profile);
+  }
+  m_text(v, "dns_address", m->address);
+  bool running = m_running(m);
+  m_flag(v, "dns_running", running);
+  uint8_t *wire = malloc(DNS_MAX_PACKET);
+  size_t n = 0;
+  bool ok = running && wire && *m->marker &&
+            !m_dns(m->address, m->marker, 1, false, wire, &n) &&
+            dns_u16(wire + 6) > 0;
+  free(wire);
+  m_flag(v, "dns_ok", ok);
+  return v;
+}
+static J *records(struct manager *m, const char *target) {
+  struct preview p;
+  if (m_preview(m, &p))
+    return NULL;
+  char q[256], source[64], filter[128], group[128], offset_text[32],
+      limit_text[32];
+  m_query_parameter(target, "q", q, sizeof(q));
+  m_query_parameter(target, "source", source, sizeof(source));
+  m_query_parameter(target, "state", filter, sizeof(filter));
+  m_query_parameter(target, "group", group, sizeof(group));
+  m_query_parameter(target, "offset", offset_text, sizeof(offset_text));
+  m_query_parameter(target, "limit", limit_text, sizeof(limit_text));
+  int offset = atoi(offset_text), limit = atoi(limit_text);
+  if (offset < 0)
+    offset = 0;
+  if (limit < 1 || limit > 100)
+    limit = 50;
+  J *v = json_object_new_object(), *rows = json_object_new_array();
+  m_add(v, "rows", rows);
+  size_t n;
+  char **keys = m_keys(p.entries, &n);
+  int total = 0;
+  for (size_t i = 0; i < n; i++) {
+    const char *domain = keys[i], *owner = m_str(p.owners, domain),
+               *assigned = m_str(p.assignments, domain);
+    if (*q && !strstr(domain, q))
+      continue;
+    if (*source && strcmp(source, owner))
+      continue;
+    if (*group && ((!strcmp(group, "ungrouped") && *assigned) ||
+                   (strcmp(group, "ungrouped") && strcmp(group, assigned))))
+      continue;
+    J *diagnostic = m_get(m_get(m->state, "diagnostics"), domain),
+      *checks = m_get(diagnostic, "checks");
+    const char *state = "Не проверено";
+    if (checks && json_object_array_length(checks))
+      state = m_str(json_object_array_get_idx(
+                        checks, json_object_array_length(checks) - 1),
+                    "status");
+    if (*filter && strcmp(filter, state))
+      continue;
+    if (total++ < offset || json_object_array_length(rows) >= (size_t)limit)
+      continue;
+    J *row = json_object_new_object();
+    m_text(row, "domain", domain);
+    m_text(row, "source", owner);
+    m_text(row, "type", !strncmp(domain, "*.", 2) ? "wildcard" : "точная");
+    m_text(row, "status", state);
+    m_text(row, "group", assigned);
+    const char *name = "";
+    for (size_t g = 0; g < json_object_array_length(p.groups); g++) {
+      J *meta = json_object_array_get_idx(p.groups, g);
+      if (!strcmp(m_str(meta, "id"), assigned))
+        name = m_str(meta, "name");
+    }
+    m_text(row, "group_name", name);
+    m_add(row, "ips", m_copy(m_get(p.entries, domain)));
+    m_add(row, "conflicts", m_copy(m_get(p.conflicts, domain)));
+    m_add(row, "last_check", m_copy(diagnostic));
+    json_object_array_add(rows, row);
+  }
+  free(keys);
+  m_num(v, "total", total);
+  m_num(v, "offset", offset);
+  m_num(v, "limit", limit);
+  m_add(v, "imported_groups", m_copy(p.groups));
+  m_preview_free(&p);
+  return v;
+}
+static int import_file(struct manager *m, const char *id, const char *data,
+                       size_t n) {
+  if (!m_id(id) || n > 8 << 20)
+    return m_error(m, "Неверный ID или файл больше 8 МиБ");
+  J *table =
+      m_parse_hosts(m, data, n, m_bool(m->config, "allow_special"), NULL, NULL);
+  if (!table)
+    return -1;
+  bool empty = !json_object_object_length(table);
+  json_object_put(table);
+  if (empty)
+    return m_error(m, "HOSTS не содержит рабочих записей");
+  char rel[128], path[4096];
+  snprintf(rel, sizeof(rel), "imports/%s.hosts", id);
+  m_path(m, path, rel);
+  return m_write(path, data, n) ? m_error(m, "Не удалось сохранить импорт") : 0;
+}
+static J *engine_action(struct manager *m, J *a) {
+  const char *command = m_str(a, "command"), *argument = m_str(a, "argument");
+  if (!strcmp(command, "verify")) {
+    if (m_verify(m, NULL))
+      return NULL;
+    return json_object_new_string("DNS и активный HOSTS проверены");
+  }
+  if (!strcmp(command, "start") || !strcmp(command, "stop") ||
+      !strcmp(command, "restart")) {
+    if (m_service(m, command))
+      return NULL;
+    return json_object_new_string("Готово");
+  }
+  if (!strcmp(command, "hosts-reload")) {
+    if (m_reload(m))
+      return NULL;
+    return json_object_new_string("HOSTS перечитан и проверен");
+  }
+  if (!strcmp(command, "version"))
+    return json_object_new_string("SmartDNS Manager " SMARTDNS_VERSION " C11");
+  if (!strcmp(command, "hosts-export"))
+    return json_object_new_string_len((const char *)smartdns_builtin_hosts,
+                                      (int)smartdns_builtin_hosts_size);
+  J *profile = m_profile(m);
+  if (!profile)
+    return NULL;
+  if (!strcmp(command, "list") || !strcmp(command, "status") ||
+      !strcmp(command, "hosts-status") || !strcmp(command, "hosts-check")) {
+    struct buffer out = {0};
+    if (!strcmp(command, "list")) {
+      const char *names[] = {"upstreams", "fallbacks"};
+      for (unsigned i = 0; i < 2; i++) {
+        J *list = m_get(profile, names[i]);
+        for (size_t k = 0; k < json_object_array_length(list); k++)
+          m_printf(&out, "%s %s\n", i ? "Резерв" : "Основной",
+                   json_object_get_string(json_object_array_get_idx(list, k)));
+      }
+    } else
+      m_printf(&out, "DNS: %s\nПрофиль: %s\n",
+               m_running(m) ? "работает" : "остановлен",
+               m_str(profile, "mode"));
+    J *v = json_object_new_string(out.data ? out.data : "");
+    free(out.data);
+    json_object_put(profile);
+    return v;
+  }
+  if (!strcmp(command, "test")) {
+    struct upstream u;
+    if (upstream_init(&u, argument)) {
+      json_object_put(profile);
+      m_error(m, "Неверный DNS URL");
+      return NULL;
+    }
+    const char *ips[] = {"1.1.1.1", "8.8.8.8", "77.88.8.8"};
+    struct bootstrap_servers boot = {ips, 3};
+    uint8_t q[512], *answer = malloc(DNS_MAX_PACKET);
+    size_t qn = dns_make_question(q, "example.com", 1, 0), an = 0;
+    int r = answer ? upstream_exchange(&u, &boot, NULL, q, qn, answer, &an,
+                                       dns_now_ms() + 5000)
+                   : -1;
+    free(answer);
+    upstream_free(&u);
+    json_object_put(profile);
+    if (r) {
+      m_error(m, "DNS-сервер не ответил");
+      return NULL;
+    }
+    return json_object_new_string("DNS-сервер ответил; TLS проверен");
+  }
+  if (!strcmp(command, "add") || !strcmp(command, "fallback") ||
+      !strcmp(command, "remove")) {
+    struct upstream u;
+    if (upstream_init(&u, argument)) {
+      json_object_put(profile);
+      m_error(m, "Неверный DNS URL");
+      return NULL;
+    }
+    upstream_free(&u);
+    if (!strcmp(command, "remove")) {
+      const char *fields[] = {"upstreams", "fallbacks"};
+      for (unsigned i = 0; i < 2; i++) {
+        J *old = m_get(profile, fields[i]), *next = json_object_new_array();
+        for (size_t k = 0; k < json_object_array_length(old); k++) {
+          J *v = json_object_array_get_idx(old, k);
+          if (strcmp(json_object_get_string(v), argument))
+            json_object_array_add(next, json_object_get(v));
+        }
+        m_add(profile, fields[i], next);
+      }
+    } else {
+      J *list = m_get(profile,
+                      !strcmp(command, "fallback") ? "fallbacks" : "upstreams");
+      if (!m_contains(list, argument))
+        json_object_array_add(list, json_object_new_string(argument));
+    }
+    int r = m_set_profile(m, profile);
+    json_object_put(profile);
+    return r ? NULL
+             : json_object_new_string("DNS-серверы сохранены и проверены");
+  }
+  json_object_put(profile);
+  m_error(m, "Команда не разрешена");
+  return NULL;
+}
+static J *action(struct manager *m, J *a) {
+  const char *name = m_str(a, "action");
+  if (!strcmp(name, "preview") || !strcmp(name, "apply") ||
+      !strcmp(name, "update")) {
+    if (!strcmp(name, "update") &&
+        m_update(m, m_bool(a, "force"), m_str(a, "id"), m_bool(a, "apply")))
+      return NULL;
+    struct preview p;
+    if (m_preview(m, &p))
+      return NULL;
+    if (!strcmp(name, "apply") && m_apply(m, &p, m_str(a, "hash"))) {
+      m_preview_free(&p);
+      return NULL;
+    }
+    J *v = m_preview_json(&p);
+    m_preview_free(&p);
+    return v;
+  }
+  if (!strcmp(name, "engine"))
+    return engine_action(m, a);
+  if (!strcmp(name, "diagnose"))
+    return m_diagnose(m, m_str(a, "domain"), m_str(a, "public"));
+  if (!strcmp(name, "backup")) {
+    J *s = m_snapshot(m);
+    if (s && m_backup(m, s)) {
+      json_object_put(s);
+      return NULL;
+    }
+    return s;
+  }
+  if (!strcmp(name, "restore") || !strcmp(name, "restore-upload")) {
+    J *s = NULL;
+    if (!strcmp(name, "restore")) {
+      const char *id = m_str(a, "id");
+      if (!m_id(id)) {
+        m_error(m, "Неверный ID копии");
+        return NULL;
+      }
+      char rel[128], path[4096];
+      snprintf(rel, sizeof(rel), "backups/%s.json", id);
+      m_path(m, path, rel);
+      s = m_json_file(path);
+    } else
+      s = m_copy(m_get(a, "snapshot"));
+    if (!s) {
+      m_error(m, "Резервная копия не найдена");
+      return NULL;
+    }
+    int result = m_restore(m, s, true);
+    json_object_put(s);
+    return result ? NULL
+                  : json_object_new_string("Копия восстановлена и проверена");
+  }
+  if (!strcmp(name, "import")) {
+    const char *data = m_str(a, "content");
+    return import_file(m, m_str(a, "id"), data, strlen(data))
+               ? NULL
+               : json_object_new_string("Файл сохранён");
+  }
+  if (!strcmp(name, "select-ips"))
+    return m_select_ips(m)
+               ? NULL
+               : json_object_new_string("Альтернативные IP проверены");
+  if (!strcmp(name, "reset") || !strcmp(name, "builtin")) {
+    J *c = !strcmp(name, "reset") ? m_default() : m_copy(m->config);
+    if (!strcmp(name, "reset")) {
+      const char *keep[] = {"manual", "exclusions",    "disabled",
+                            "pinned", "allow_special", "listen"};
+      for (size_t i = 0; i < 6; i++)
+        m_add(c, keep[i], m_copy(m_get(m->config, keep[i])));
+    } else {
+      if (import_file(m, "builtin", (const char *)smartdns_builtin_hosts,
+                      smartdns_builtin_hosts_size)) {
+        json_object_put(c);
+        return NULL;
+      }
+      J *sources = m_get(c, "sources");
+      bool found = false;
+      for (size_t i = 0; i < json_object_array_length(sources); i++) {
+        J *s = json_object_array_get_idx(sources, i);
+        bool builtin = !strcmp(m_str(s, "id"), "builtin");
+        m_flag(s, "enabled", builtin);
+        if (builtin)
+          found = true;
+      }
+      if (!found) {
+        J *s = json_object_new_object();
+        m_text(s, "id", "builtin");
+        m_text(s, "name", "Встроенный DNS-список");
+        m_text(s, "description", "Начальный набор DNS-записей");
+        m_text(s, "url", "local:builtin");
+        m_text(s, "format", "hosts");
+        m_flag(s, "enabled", true);
+        m_num(s, "priority", 10);
+        m_num(s, "interval_hours", 24);
+        json_object_array_add(sources, s);
+      }
+    }
+    char path[4096];
+    m_path(m, path, "config.json");
+    if (m_validate(m, c) || m_json_save(path, c)) {
+      json_object_put(c);
+      return NULL;
+    }
+    json_object_put(m->config);
+    m->config = c;
+    if (!strcmp(name, "builtin") && m_update(m, true, "builtin", false))
+      return NULL;
+    return json_object_new_string("Настройки подготовлены");
+  }
+  m_error(m, "Неизвестное действие");
+  return NULL;
+}
+static int tar_file(struct buffer *tar, const char *name, const char *data,
+                    size_t size) {
+  char header[512] = {0};
+  snprintf(header, 100, "%s", name);
+  snprintf(header + 100, 8, "%07o", 0600);
+  snprintf(header + 108, 8, "%07o", 0);
+  snprintf(header + 116, 8, "%07o", 0);
+  snprintf(header + 124, 12, "%011llo", (unsigned long long)size);
+  snprintf(header + 136, 12, "%011o", 0);
+  memset(header + 148, ' ', 8);
+  header[156] = '0';
+  memcpy(header + 257, "ustar", 5);
+  memcpy(header + 263, "00", 2);
+  unsigned sum = 0;
+  for (unsigned i = 0; i < 512; i++)
+    sum += (unsigned char)header[i];
+  snprintf(header + 148, 8, "%06o", sum);
+  header[154] = 0;
+  header[155] = ' ';
+  if (m_buffer(tar, header, 512) || m_buffer(tar, data, size))
+    return -1;
+  char zero[512] = {0};
+  return m_buffer(tar, zero, (512 - size % 512) % 512);
+}
+static int gzip_store(struct buffer *out, const char *data, size_t n) {
+  const unsigned char header[] = {31, 139, 8, 0, 0, 0, 0, 0, 0, 255};
+  if (m_buffer(out, header, sizeof(header)))
+    return -1;
+  uint32_t crc = 0xffffffffU;
+  for (size_t i = 0; i < n; i++) {
+    crc ^= (unsigned char)data[i];
+    for (unsigned k = 0; k < 8; k++)
+      crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
+  }
+  size_t offset = 0;
+  do {
+    size_t size = n - offset;
+    if (size > 65535)
+      size = 65535;
+    unsigned char block[5] = {(unsigned char)(offset + size == n),
+                              (unsigned char)size, (unsigned char)(size >> 8),
+                              (unsigned char)~size,
+                              (unsigned char)(~size >> 8)};
+    if (m_buffer(out, block, 5) || m_buffer(out, data + offset, size))
+      return -1;
+    offset += size;
+  } while (offset < n);
+  unsigned char tail[8];
+  crc = ~crc;
+  for (unsigned k = 0; k < 4; k++) {
+    tail[k] = (unsigned char)(crc >> (8 * k));
+    tail[4 + k] = (unsigned char)((uint32_t)n >> (8 * k));
+  }
+  return m_buffer(out, tail, 8);
+}
+static int export_data(struct manager *m, const char *target,
+                       struct response *r) {
+  char kind[32], id[64], path[4096];
+  m_query_parameter(target, "kind", kind, sizeof(kind));
+  m_query_parameter(target, "id", id, sizeof(id));
+  r->type = "application/octet-stream";
+  r->filename = "smartdns-export.json";
+  if (!strcmp(kind, "config")) {
+    const char *s =
+        json_object_to_json_string_ext(m->config, JSON_C_TO_STRING_PRETTY);
+    return m_buffer(&r->body, s, strlen(s));
+  }
+  if (!strcmp(kind, "hosts")) {
+    m_path(m, path, "active.hosts");
+    r->filename = "active.hosts";
+  } else if (!strcmp(kind, "backup")) {
+    if (!m_id(id))
+      return m_error(m, "Неверный ID копии");
+    char rel[128];
+    snprintf(rel, sizeof(rel), "backups/%s.json", id);
+    m_path(m, path, rel);
+    r->filename = "smartdns-backup.json";
+  } else if (!strcmp(kind, "source")) {
+    if (!m_id(id))
+      return m_error(m, "Неверный ID источника");
+    const char *hash = m_str(m_get(m_get(m->state, "sources"), id), "sha256");
+    if (strlen(hash) != 64 || strspn(hash, "0123456789abcdef") != 64)
+      return m_error(m, "Источник ещё не загружен");
+    char rel[96];
+    snprintf(rel, sizeof(rel), "cache/%s.hosts", hash);
+    m_path(m, path, rel);
+    r->filename = "source.hosts";
+  } else if (!strcmp(kind, "archive")) {
+    J *snapshot = m_snapshot(m);
+    if (!snapshot || m_backup(m, snapshot)) {
+      if (snapshot)
+        json_object_put(snapshot);
+      return -1;
+    }
+    struct buffer tar = {0};
+    const char *s =
+        json_object_to_json_string_ext(snapshot, JSON_C_TO_STRING_PLAIN);
+    int result = tar_file(&tar, "snapshot.json", s, strlen(s));
+    s = json_object_to_json_string_ext(m_get(snapshot, "config"),
+                                       JSON_C_TO_STRING_PRETTY);
+    result = result || tar_file(&tar, "config.json", s, strlen(s));
+    m_path(m, path, "active.hosts");
+    size_t n;
+    char *data = m_read(path, 24 << 20, &n);
+    if (data) {
+      result = result || tar_file(&tar, "active.hosts", data, n);
+      free(data);
+    } else
+      result = -1;
+    char zeros[1024] = {0};
+    result = result || m_buffer(&tar, zeros, sizeof(zeros));
+    if (!result)
+      result = gzip_store(&r->body, tar.data, tar.size);
+    free(tar.data);
+    json_object_put(snapshot);
+    r->type = "application/gzip";
+    r->filename = "smartdns-backup.tar.gz";
+    return result;
+  } else
+    return m_error(m, "Неизвестный вид экспорта");
+  size_t n;
+  char *data = m_read(path, 32 << 20, &n);
+  if (!data)
+    return m_error(m, "Файл экспорта не найден");
+  int result = m_buffer(&r->body, data, n);
+  free(data);
+  return result;
+}
+void m_route(struct manager *m, const char *method, const char *target,
+             const char *body, struct response *r) {
+  r->status = 200;
+  m->error[0] = 0;
+  if (m->resident &&
+      ((!strncmp(target, "/api/action", 11) && !strcmp(method, "POST")) ||
+       (!strncmp(target, "/api/dns-profile", 16) && !strcmp(method, "PUT")) ||
+       (!strcmp(method, "GET") &&
+        (!strncmp(target, "/api/records", 12) ||
+         !strncmp(target, "/api/imported-groups", 20) ||
+         !strncmp(target, "/api/export", 11))))) {
+    if (m_remote_task(m, method, target, body, r))
+      reply(m, r, NULL, true);
+    return;
+  }
+  char path[256];
+  const char *query = strchr(target, '?');
+  size_t n = query ? (size_t)(query - target) : strlen(target);
+  if (n >= sizeof(path)) {
+    m_error(m, "Слишком длинный адрес");
+    reply(m, r, NULL, true);
+    return;
+  }
+  memcpy(path, target, n);
+  path[n] = 0;
+  J *data = NULL, *input = NULL;
+  bool failed = false;
+  if (strcmp(method, "GET")) {
+    input = m_json_parse(body && *body ? body : "{}");
+    if (!input || !json_object_is_type(input, json_type_object)) {
+      if (input)
+        json_object_put(input);
+      m_error(m, "Ожидается один JSON-объект");
+      reply(m, r, NULL, true);
+      return;
+    }
+  }
+  if (!strcmp(method, "GET") && !strcmp(path, "/api/status"))
+    data = status(m);
+  else if (!strcmp(method, "GET") && !strcmp(path, "/api/counts")) {
+    refresh_counts(m);
+    data = json_object_new_object();
+    m_num(data, "domains", m->domains);
+    m_num(data, "wildcards", m->wildcards);
+    m_num(data, "ips", m->ips);
+    m_text(data, "marker", m->marker);
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/api/config"))
+    data = m_copy(m->config);
+  else if (!strcmp(method, "PUT") && !strcmp(path, "/api/config")) {
+    char file[4096];
+    m_path(m, file, "config.json");
+    failed = m_validate(m, input) || m_json_save(file, input);
+    if (!failed) {
+      json_object_put(m->config);
+      m->config = m_copy(input);
+      m_text(m->state, "pending", "");
+      failed = m_save(m);
+    }
+    data = json_object_new_object();
+    m_flag(data, "saved", !failed);
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/api/runtime")) {
+    struct buffer address = {0}, snapshot = {0};
+    m_printf(&address, "/snapshot%s", query ? query : "?limit=10");
+    int result = m_ipc_raw(m, "GET", address.data, NULL, &snapshot);
+    free(address.data);
+    if (!result && snapshot.size >= 2 && snapshot.data[0] == '{' &&
+        snapshot.data[snapshot.size - 1] == '}') {
+      data = json_object_new_object();
+      J *resources = m_resources();
+      m_num(data, "manager_rss_kib", m_int(resources, "rss_kib"));
+      m_num(data, "manager_last_update_peak_kib",
+            m_int(m->state, "last_update_peak_kib"));
+      m_num(data, "manager_last_task_peak_kib",
+            m_int(m->state, "last_task_peak_kib"));
+      m_add(data, "manager_uptime_seconds",
+            json_object_new_double((double)(dns_now_ms() - m->started) / 1000));
+      m_add(data, "manager_resources", resources);
+      m_add(data, "router_resources", m_router_resources());
+      /* The DNS snapshot is already JSON. Parsing its history every poll keeps
+         allocator pages resident in the long-lived panel process. */
+      const char *metadata =
+          json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN);
+      m_buffer(&r->body, metadata, strlen(metadata) - 1);
+      if (snapshot.size > 2) {
+        m_buffer(&r->body, ",", 1);
+        m_buffer(&r->body, snapshot.data + 1, snapshot.size - 1);
+      } else
+        m_buffer(&r->body, "}", 1);
+      json_object_put(data);
+      free(snapshot.data);
+      r->type = "application/json; charset=utf-8";
+      if (input)
+        json_object_put(input);
+      return;
+    }
+    free(snapshot.data);
+  } else if (!strcmp(method, "POST") &&
+             (!strcmp(path, "/api/journal") || !strcmp(path, "/api/cache") ||
+              !strcmp(path, "/api/explain"))) {
+    if (!strcmp(path, "/api/explain")) {
+      const char *raw = m_str(input, "domain");
+      char domain[256];
+      snprintf(domain, sizeof(domain), "%s", raw);
+      if (strlen(raw) >= sizeof(domain) || !m_domain(domain) ||
+          !strncmp(domain, "*.", 2)) {
+        m_error(m, "Нужен точный домен");
+        reply(m, r, NULL, true);
+        if (input)
+          json_object_put(input);
+        return;
+      }
+      m_text(input, "domain", domain);
+    }
+    data = m_ipc(m, "POST", path + 4, input);
+    if (data && !strcmp(path, "/api/journal") && m_get(input, "enabled")) {
+      m_add(m->config, "query_log_enabled", m_copy(m_get(input, "enabled")));
+      char file[4096];
+      m_path(m, file, "config.json");
+      failed = m_json_save(file, m->config);
+    }
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/api/records"))
+    data = records(m, target);
+  else if (!strcmp(method, "GET") && !strcmp(path, "/api/imported-groups")) {
+    struct preview p;
+    if (!m_preview(m, &p)) {
+      data = m_copy(p.groups);
+      m_preview_free(&p);
+    }
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/api/dns-profile"))
+    data = m_profile(m);
+  else if (!strcmp(method, "PUT") && !strcmp(path, "/api/dns-profile")) {
+    failed = m_set_profile(m, input);
+    data = json_object_new_object();
+    m_flag(data, "saved", !failed);
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/api/backups"))
+    data = m_backups(m);
+  else if (!strcmp(method, "GET") && !strcmp(path, "/api/export")) {
+    failed = export_data(m, target, r);
+    if (!failed) {
+      if (input)
+        json_object_put(input);
+      return;
+    }
+    free(r->body.data);
+    memset(&r->body, 0, sizeof(r->body));
+    r->filename = NULL;
+  } else if (!strcmp(method, "POST") && !strcmp(path, "/api/action"))
+    data = action(m, input);
+  else {
+    r->status = 404;
+    m_error(m, "Адрес не найден");
+    failed = true;
+  }
+  if (!data && !failed)
+    failed = true;
+  if (input)
+    json_object_put(input);
+  reply(m, r, data, failed);
+}

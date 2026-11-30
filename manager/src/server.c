@@ -1,0 +1,537 @@
+/* SPDX-License-Identifier: MIT */
+#include "manager.h"
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+extern const unsigned char *m_asset(const char *, size_t *, const char **);
+extern const unsigned char smartdns_builtin_hosts[];
+extern const size_t smartdns_builtin_hosts_size;
+static struct manager *active_manager;
+bool m_manager_stopping(void) { return active_manager && active_manager->stop; }
+static void manager_signal(int signal) {
+  (void)signal;
+  if (active_manager)
+    active_manager->stop = true;
+}
+struct http_pool {
+  struct manager *manager;
+  int sockets[32];
+  size_t used;
+  bool stop;
+  pthread_mutex_t lock, body_lock;
+  pthread_cond_t ready;
+};
+static int socket_send(int fd, const char *data, size_t n) {
+  while (n) {
+    ssize_t k = send(fd, data, n, MSG_NOSIGNAL);
+    if (k < 0 && errno == EINTR)
+      continue;
+    if (k <= 0)
+      return -1;
+    data += k;
+    n -= (size_t)k;
+  }
+  return 0;
+}
+static void serve_client(struct http_pool *pool, int fd) {
+  char headers[16384];
+  size_t used = 0, header_size = 0;
+  struct timeval timeout = {5, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  timeout.tv_sec = 15;
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  bool body_locked = false;
+  char *body = NULL;
+  struct response response = {.status = 200,
+                              .type = "text/plain; charset=utf-8"};
+  while (used + 1 < sizeof(headers)) {
+    ssize_t n = recv(fd, headers + used, sizeof(headers) - used - 1, 0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      goto done;
+    used += (size_t)n;
+    headers[used] = 0;
+    char *end = strstr(headers, "\r\n\r\n");
+    if (end) {
+      header_size = (size_t)(end - headers) + 4;
+      break;
+    }
+  }
+  if (!header_size)
+    goto done;
+  char method[8], target[2048], version[16];
+  if (sscanf(headers, "%7s %2047s %15s", method, target, version) != 3 ||
+      target[0] != '/' ||
+      (strcmp(version, "HTTP/1.1") && strcmp(version, "HTTP/1.0")))
+    goto done;
+  size_t content_length = 0;
+  bool length_seen = false;
+  for (char *line = strstr(headers, "\r\n");
+       line && line < headers + header_size - 2;) {
+    line += 2;
+    char *end = strstr(line, "\r\n");
+    if (!end)
+      goto done;
+    if (!strncasecmp(line, "Transfer-Encoding:", 18))
+      goto done;
+    if (!strncasecmp(line, "Content-Length:", 15)) {
+      if (length_seen)
+        goto done;
+      length_seen = true;
+      char *last;
+      unsigned long length = strtoul(line + 15, &last, 10);
+      while (*last == ' ' || *last == '\t')
+        last++;
+      if (last != end || length > 20 << 20)
+        goto done;
+      content_length = (size_t)length;
+    }
+    line = end;
+  }
+  if (strcmp(method, "GET")) {
+    pthread_mutex_lock(&pool->body_lock);
+    body_locked = true;
+  } else if (content_length)
+    goto done;
+  body = malloc(content_length + 1);
+  if (!body)
+    goto done;
+  size_t received = used - header_size;
+  if (received > content_length)
+    goto done;
+  memcpy(body, headers + header_size, received);
+  while (received < content_length) {
+    ssize_t n = recv(fd, body + received, content_length - received, 0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      goto done;
+    received += (size_t)n;
+  }
+  if (memchr(body, 0, content_length))
+    goto done;
+  body[content_length] = 0;
+  if (!strncmp(target, "/api/", 5)) {
+    pthread_mutex_lock(&pool->manager->lock);
+    m_route(pool->manager, method, target, body, &response);
+    pthread_mutex_unlock(&pool->manager->lock);
+  } else if (!strcmp(method, "GET")) {
+    char path[2048];
+    snprintf(path, sizeof(path), "%s", target);
+    char *query = strchr(path, '?');
+    if (query)
+      *query = 0;
+    const char *name = !strcmp(path, "/") ? "index.html" : path + 1;
+    size_t n = 0;
+    const char *type = NULL;
+    const unsigned char *asset = m_asset(name, &n, &type);
+    if (asset) {
+      response.type = type;
+      m_buffer(&response.body, asset, n);
+    } else {
+      response.status = 404;
+      m_buffer(&response.body, "Not found", 9);
+    }
+  } else {
+    response.status = 405;
+    m_buffer(&response.body, "Method not allowed", 18);
+  }
+  struct buffer output = {0};
+  m_printf(&output,
+           "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: "
+           "%zu\r\nConnection: close\r\nX-Content-Type-Options: "
+           "nosniff\r\nCache-Control: no-store\r\n",
+           response.status,
+           response.status == 200   ? "OK"
+           : response.status == 404 ? "Not Found"
+                                    : "Bad Request",
+           response.type ? response.type : "application/octet-stream",
+           response.body.size);
+  if (response.filename)
+    m_printf(&output, "Content-Disposition: attachment; filename=%s\r\n",
+             response.filename);
+  m_buffer(&output, "\r\n", 2);
+  if (!socket_send(fd, output.data, output.size))
+    socket_send(fd, response.body.data, response.body.size);
+  free(output.data);
+done:
+  free(body);
+  free(response.body.data);
+  close(fd);
+  if (body_locked)
+    pthread_mutex_unlock(&pool->body_lock);
+}
+static void *http_worker(void *context) {
+  struct http_pool *pool = context;
+  for (;;) {
+    pthread_mutex_lock(&pool->lock);
+    while (!pool->used && !pool->stop)
+      pthread_cond_wait(&pool->ready, &pool->lock);
+    if (pool->stop) {
+      pthread_mutex_unlock(&pool->lock);
+      break;
+    }
+    int fd = pool->sockets[0];
+    memmove(pool->sockets, pool->sockets + 1, (--pool->used) * sizeof(int));
+    pthread_mutex_unlock(&pool->lock);
+    serve_client(pool, fd);
+  }
+  return NULL;
+}
+static time_t parse_time(const char *text) {
+  struct tm t = {0};
+  int y, mo, d, h, mi, s;
+  if (sscanf(text, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) != 6)
+    return 0;
+  t.tm_year = y - 1900;
+  t.tm_mon = mo - 1;
+  t.tm_mday = d;
+  t.tm_hour = h;
+  t.tm_min = mi;
+  t.tm_sec =
+      s; /* UTC; civil conversion does not depend on router's local timezone. */
+  int year = y - (mo <= 2);
+  int era = (year >= 0 ? year : year - 399) / 400;
+  unsigned yoe = (unsigned)(year - era * 400);
+  unsigned mp = (unsigned)(mo + (mo > 2 ? -3 : 9));
+  unsigned days = (153 * mp + 2) / 5 + (unsigned)d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + days;
+  (void)t;
+  return (time_t)((int64_t)(era * 146097 + (int)doe - 719468) * 86400 +
+                  h * 3600 + mi * 60 + s);
+}
+static void *scheduler(void *context) {
+  struct manager *m = context;
+  uint64_t next = 0;
+  while (!m->stop) {
+    if (dns_now_ms() >= next) {
+      next = dns_now_ms() + 60000;
+      pthread_mutex_lock(&m->lock);
+      if (m_bool(m->config, "auto_update")) {
+        J *sources = m_copy(m_get(m->config, "sources"));
+        bool updated = false;
+        for (size_t i = 0; i < json_object_array_length(sources) && !m->stop;
+             i++) {
+          J *source = json_object_array_get_idx(sources, i),
+            *st = m_get(m_get(m->state, "sources"), m_str(source, "id"));
+          if (m_bool(source, "enabled") &&
+              (strcmp(m_str(source, "url"), m_str(st, "url")) ||
+               parse_time(m_str(st, "next")) <= time(NULL))) {
+            m_update(m, false, m_str(source, "id"), false);
+            updated = true;
+          }
+        }
+        if (updated && m_bool(m->config, "auto_apply") && !m->stop) {
+          m_update(m, false, "@commit", true);
+        }
+        json_object_put(sources);
+      }
+      pthread_mutex_unlock(&m->lock);
+    }
+    struct timespec wait = {0, 200000000};
+    nanosleep(&wait, NULL);
+  }
+  return NULL;
+}
+static int http_listen(const char *address_text) {
+  char host[256], port[16];
+  const char *begin = address_text, *end;
+  if (*begin == '[') {
+    begin++;
+    end = strchr(begin, ']');
+    if (!end || end[1] != ':')
+      return -1;
+    snprintf(port, sizeof(port), "%s", end + 2);
+  } else {
+    end = strrchr(begin, ':');
+    if (!end)
+      return -1;
+    snprintf(port, sizeof(port), "%s", end + 1);
+  }
+  size_t n = (size_t)(end - begin);
+  if (n >= sizeof(host))
+    return -1;
+  memcpy(host, begin, n);
+  host[n] = 0;
+  struct addrinfo hints = {0}, *addresses = NULL;
+  hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(*host ? host : NULL, port, &hints, &addresses))
+    return -1;
+  int fd = socket(addresses->ai_family, SOCK_STREAM, 0);
+  if (fd >= 0) {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (bind(fd, addresses->ai_addr, addresses->ai_addrlen) || listen(fd, 32)) {
+      close(fd);
+      fd = -1;
+    }
+  }
+  freeaddrinfo(addresses);
+  return fd;
+}
+static J *empty_state(void) {
+  J *state = json_object_new_object();
+  m_add(state, "sources", json_object_new_object());
+  m_add(state, "history", json_object_new_array());
+  m_add(state, "diagnostics", json_object_new_object());
+  m_add(state, "selections", json_object_new_object());
+  m_text(state, "applied", "0001-01-01T00:00:00Z");
+  m_text(state, "selection_checked", "0001-01-01T00:00:00Z");
+  m_text(state, "last_error", "");
+  m_text(state, "pending", "");
+  return state;
+}
+static int serve(struct manager *m) {
+  char lock[4096];
+  m_path(m, lock, "manager.lock");
+  m->lockfd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (m->lockfd < 0 || flock(m->lockfd, LOCK_EX | LOCK_NB))
+    return m_error(m, "Менеджер уже запущен");
+  if (m_recover(m))
+    return -1;
+  int fd = http_listen(*m->listen ? m->listen : m_str(m->config, "listen"));
+  if (fd < 0)
+    return m_error(m, "Не удалось открыть порт панели");
+  active_manager = m;
+  struct sigaction sa = {0};
+  sa.sa_handler = manager_signal;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGTERM, &sa, NULL);
+  sigaction(SIGINT, &sa, NULL);
+  signal(SIGPIPE, SIG_IGN);
+  struct http_pool pool = {0};
+  pool.manager = m;
+  pthread_mutex_init(&pool.lock, NULL);
+  pthread_mutex_init(&pool.body_lock, NULL);
+  pthread_cond_init(&pool.ready, NULL);
+  pthread_t workers[4], timer;
+  size_t started = 0;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 512 * 1024);
+  for (size_t i = 0; i < 4; i++) {
+    if (pthread_create(&workers[i], &attr, http_worker, &pool))
+      break;
+    started++;
+  }
+  bool scheduler_started =
+      started == 4 && !pthread_create(&timer, &attr, scheduler, m);
+  pthread_attr_destroy(&attr);
+  if (!scheduler_started)
+    m->stop = true;
+  while (!m->stop) {
+    struct pollfd pollfd = {fd, POLLIN, 0};
+    if (poll(&pollfd, 1, 200) <= 0)
+      continue;
+    int client = accept(fd, NULL, NULL);
+    if (client < 0)
+      continue;
+    fcntl(client, F_SETFD, FD_CLOEXEC);
+    pthread_mutex_lock(&pool.lock);
+    if (pool.used < 32) {
+      pool.sockets[pool.used++] = client;
+      pthread_cond_signal(&pool.ready);
+    } else
+      close(client);
+    pthread_mutex_unlock(&pool.lock);
+  }
+  close(fd);
+  pthread_mutex_lock(&pool.lock);
+  pool.stop = true;
+  for (size_t i = 0; i < pool.used; i++)
+    close(pool.sockets[i]);
+  pool.used = 0;
+  pthread_cond_broadcast(&pool.ready);
+  pthread_mutex_unlock(&pool.lock);
+  for (size_t i = 0; i < started; i++)
+    pthread_join(workers[i], NULL);
+  if (scheduler_started)
+    pthread_join(timer, NULL);
+  pthread_mutex_destroy(&pool.lock);
+  pthread_mutex_destroy(&pool.body_lock);
+  pthread_cond_destroy(&pool.ready);
+  active_manager = NULL;
+  return scheduler_started ? 0 : -1;
+}
+int manager_main(int argc, char **argv) {
+  const char *mode = argc > 1 ? argv[1] : "serve";
+  if (!strcmp(mode, "install") || !strcmp(mode, "uninstall") ||
+      !strcmp(mode, "update"))
+    return m_install_main(argc, argv);
+  struct manager *m = calloc(1, sizeof(*m));
+  if (!m)
+    return 1;
+  m->started = dns_now_ms();
+  m->lockfd = -1;
+  bool openwrt = access("/etc/openwrt_release", F_OK) == 0;
+  snprintf(m->dir, sizeof(m->dir), "%s",
+           openwrt ? "/etc/smartdns-manager" : "/opt/etc/smartdns-manager");
+  snprintf(m->conf, sizeof(m->conf), "%s",
+           openwrt ? "/etc/smartdns.conf" : "/opt/etc/smartdns.conf");
+  snprintf(m->init, sizeof(m->init), "%s",
+           openwrt ? "/etc/init.d/smartdns-dns"
+                   : "/opt/etc/init.d/S56smartdns-dns");
+  snprintf(m->platform, sizeof(m->platform), "%s",
+           openwrt ? "OpenWrt" : "Keenetic / Netcraze");
+  const char *seed = NULL, *domain = "example.com", *address = NULL,
+             *source_id = "", *task_request = NULL;
+  bool force_source = false, apply_source = false;
+  int result = -1;
+  for (int i = 2; i < argc; i++) {
+    if (!strcmp(argv[i], "--request") && i + 1 < argc)
+      task_request = argv[++i];
+    else if (!strcmp(argv[i], "--source") && i + 1 < argc)
+      source_id = argv[++i];
+    else if (!strcmp(argv[i], "--force") && i + 1 < argc)
+      force_source = !strcmp(argv[++i], "1");
+    else if (!strcmp(argv[i], "--apply") && i + 1 < argc)
+      apply_source = !strcmp(argv[++i], "1");
+    else if (!strcmp(argv[i], "--data") && i + 1 < argc)
+      snprintf(m->dir, sizeof(m->dir), "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--dns-config") && i + 1 < argc)
+      snprintf(m->conf, sizeof(m->conf), "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--dns-init") && i + 1 < argc)
+      snprintf(m->init, sizeof(m->init), "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--listen") && i + 1 < argc)
+      snprintf(m->listen, sizeof(m->listen), "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--seed") && i + 1 < argc)
+      seed = argv[++i];
+    else if (!strcmp(argv[i], "--address") && i + 1 < argc)
+      address = argv[++i];
+    else if (argv[i][0] != '-')
+      domain = argv[i];
+    else {
+      m_error(m, "Неизвестный параметр: %s", argv[i]);
+      goto done;
+    }
+  }
+  char path[4096];
+  m_path(m, path, "config.json");
+  m->config = m_json_file(path);
+  if (!m->config) {
+    if (access(path, F_OK) == 0) {
+      m_error(m, "Повреждён config.json");
+      goto done;
+    }
+    m->config = m_default();
+  }
+  if (m_validate(m, m->config))
+    goto done;
+  m_path(m, path, "state.json");
+  m->state = m_json_file(path);
+  if (!m->state) {
+    if (access(path, F_OK) == 0) {
+      m_error(m, "Повреждён state.json");
+      goto done;
+    }
+    m->state = empty_state();
+  }
+  const char *objects[] = {"sources", "diagnostics", "selections"};
+  for (size_t i = 0; i < 3; i++)
+    if (!m_get(m->state, objects[i]))
+      m_add(m->state, objects[i], json_object_new_object());
+  if (!m_get(m->state, "history"))
+    m_add(m->state, "history", json_object_new_array());
+  pthread_mutex_init(&m->lock, NULL);
+  if (!strcmp(mode, "init")) {
+    m_path(m, path, "active.hosts");
+    if (access(path, F_OK) == 0) {
+      m_error(m, "Данные уже существуют; требуется чистая установка");
+      goto done;
+    }
+    size_t n = smartdns_builtin_hosts_size;
+    char *data = seed ? m_read(seed, 8 << 20, &n) : NULL;
+    if (seed && !data) {
+      m_error(m, "Начальный HOSTS не найден");
+      goto done;
+    }
+    if (*m->listen)
+      m_text(m->config, "listen", m->listen);
+    result = m_seed(m, data ? data : (const char *)smartdns_builtin_hosts, n);
+    free(data);
+    goto done;
+  }
+  J *p = m_profile(m);
+  if (!p)
+    goto done;
+  json_object_put(p);
+  if (address)
+    snprintf(m->address, sizeof(m->address), "%s", address);
+  if (!strcmp(mode, "verify")) {
+    result = m_verify(m, address);
+    goto done;
+  }
+  if (!strcmp(mode, "dns-query")) {
+    J *answer = m_dns_result(m->address, domain, 1);
+    J *ips = m_get(answer, "ips");
+    if (!strcmp(m_str(answer, "rcode"), "NOERROR") && ips &&
+        json_object_array_length(ips)) {
+      for (size_t i = 0; i < json_object_array_length(ips); i++)
+        printf("%s%s", i ? " " : "",
+               json_object_get_string(json_object_array_get_idx(ips, i)));
+      puts("");
+      result = 0;
+    } else
+      m_error(m, "DNS не вернул A-запись");
+    json_object_put(answer);
+    goto done;
+  }
+  if (!strcmp(mode, "rpc-task")) {
+    result = task_request ? m_run_task(m, task_request) : -1;
+    transport_cleanup();
+    goto done;
+  }
+  if (!strcmp(mode, "sync-hosts")) {
+    if (transport_init(NULL)) {
+      m_error(m, "Не удалось загрузить TLS-сертификаты");
+      goto done;
+    }
+    result = m_update(m, force_source, source_id, apply_source);
+    FILE *usage = fopen("/proc/self/status", "r");
+    if (usage) {
+      char line[256];
+      unsigned long long peak;
+      while (fgets(line, sizeof(line), usage))
+        if (sscanf(line, "VmHWM: %llu", &peak) == 1)
+          m_num(m->state, "last_update_peak_kib", (int64_t)peak);
+      fclose(usage);
+      m_save(m);
+    }
+    transport_cleanup();
+    goto done;
+  }
+  if (strcmp(mode, "serve")) {
+    m_error(m, "Режимы: serve, init, verify, dns-query, install, uninstall");
+    goto done;
+  }
+  m->resident = true;
+  result = serve(m);
+  transport_cleanup();
+done:
+  if (result)
+    fprintf(stderr, "SmartDNS Manager: %s\n",
+            *m->error ? m->error : "операция не выполнена");
+  if (m->lockfd >= 0)
+    close(m->lockfd);
+  if (m->config)
+    json_object_put(m->config);
+  if (m->state)
+    json_object_put(m->state);
+  free(m);
+  return result ? 1 : 0;
+}

@@ -1,0 +1,120 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef SMARTDNS_MANAGER_H
+#define SMARTDNS_MANAGER_H
+#include "core.h"
+#include "telemetry.h"
+#include "transport.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/types.h>
+
+typedef struct json_object J;
+J *m_keenetic_dns_snapshot(const char *);
+bool m_recovery_answer(const uint8_t *, size_t);
+struct ifaddrs;
+J *m_recovery_endpoints(const char *,const struct ifaddrs *);
+struct buffer {
+  char *data;
+  size_t size, capacity;
+};
+struct manager {
+  char dir[4096], conf[4096], init[4096], address[320], platform[64],
+      listen[320];
+  J *config, *state;
+  pthread_mutex_t lock;
+  _Atomic bool stop;
+  uint64_t started;
+  int lockfd;
+  bool resident;
+  char error[512];
+  ino_t view_inode;
+  off_t view_size;
+  time_t view_time;
+  int domains, wildcards, ips;
+  char marker[DNS_MAX_NAME];
+};
+struct preview {
+  J *entries, *owners, *conflicts, *assignments, *groups, *exclusions, *diff;
+  struct buffer hosts;
+  char hash[65];
+};
+struct response {
+  int status;
+  const char *type, *filename;
+  struct buffer body;
+  char mime[128], attachment[128];
+};
+J *m_get(J *, const char *);
+const char *m_str(J *, const char *);
+int64_t m_int(J *, const char *);
+bool m_bool(J *, const char *);
+J *m_copy(J *);
+void m_add(J *, const char *, J *);
+void m_text(J *, const char *, const char *);
+void m_num(J *, const char *, int64_t);
+void m_flag(J *, const char *, bool);
+int m_error(struct manager *, const char *, ...);
+void m_hash(const void *, size_t, char[65]);
+int m_buffer(struct buffer *, const void *, size_t);
+int m_printf(struct buffer *, const char *, ...);
+char *m_read(const char *, size_t, size_t *);
+int m_write(const char *, const void *, size_t);
+int m_json_save(const char *, J *);
+J *m_json_file(const char *);
+J *m_json_parse(const char *);
+void m_path(struct manager *, char[4096], const char *);
+int m_save(struct manager *);
+bool m_id(const char *);
+bool m_domain(char *);
+int m_lower_utf8(const char *, char *, size_t);
+bool m_public(const char *);
+bool m_contains(J *, const char *);
+char **m_keys(J *, size_t *);
+int m_exec(const char *, char *const[], struct buffer *, unsigned);
+void m_query_parameter(const char *, const char *, char *, size_t);
+J *m_resources(void);
+J *m_router_resources(void);
+J *m_default(void);
+int m_validate(struct manager *, J *);
+J *m_parse_hosts(struct manager *, const char *, size_t, bool, const char *,
+                 J **);
+int m_preview(struct manager *, struct preview *);
+void m_preview_free(struct preview *);
+J *m_preview_json(struct preview *);
+J *m_compare(J *, J *);
+int m_seed(struct manager *, const char *, size_t);
+int m_update(struct manager *, bool, const char *, bool);
+int m_apply(struct manager *, struct preview *, const char *);
+J *m_snapshot(struct manager *);
+int m_backup(struct manager *, J *);
+J *m_backups(struct manager *);
+int m_restore(struct manager *, J *, bool);
+int m_recover(struct manager *);
+void m_event(struct manager *, const char *, const char *, const char *, J *);
+J *m_ipc(struct manager *, const char *, const char *, J *);
+int m_ipc_raw(struct manager *, const char *, const char *, J *,
+              struct buffer *);
+J *m_profile(struct manager *);
+int m_set_profile(struct manager *, J *);
+int m_service(struct manager *, const char *);
+int m_reload(struct manager *);
+int m_verify(struct manager *, const char *);
+bool m_running(struct manager *);
+int m_dns(const char *, const char *, uint16_t, bool, uint8_t *, size_t *);
+J *m_dns_result(const char *, const char *, uint16_t);
+int m_fetch(struct manager *, const char *, J *, bool, struct buffer *, J **);
+int m_source_url(const char *, struct upstream *);
+int m_https(struct manager *, const char *, const char *, bool, struct buffer *,
+            int *);
+J *m_check_ip(struct manager *, const char *, const char *);
+J *m_diagnose(struct manager *, const char *, const char *);
+int m_select_ips(struct manager *);
+void m_route(struct manager *, const char *, const char *, const char *,
+             struct response *);
+int m_remote_task(struct manager *, const char *, const char *, const char *,
+                  struct response *);
+int m_run_task(struct manager *, const char *);
+int manager_main(int, char **);
+bool m_manager_stopping(void);
+int m_install_main(int, char **);
+#endif
