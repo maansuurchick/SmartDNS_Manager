@@ -2,7 +2,7 @@
 # SmartDNS Manager installer. SPDX-License-Identifier: MIT
 set -eu
 PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
-VERSION=0.7.0
+VERSION=0.7.1
 REPO=shurshick/SmartDNS_Manager
 action=install
 case "${1:-}" in
@@ -57,14 +57,14 @@ case "$(uname -m)" in
  *) die 'процессор не поддерживается';;
 esac
 expected=$(case "$platform-$arch" in
- keenetic-arm64) echo '3257a737badb7781511f0815c0d4cba43eb19ada0a684c2c6fac4f84631f3a68';;
- keenetic-mips) echo '14f78c8257d27ac7e1b1b639252d4d460a009a1f1a1f82868490c701c14cb2a0';;
- keenetic-mipsle) echo '82805277d65074a0db896a9d098db00aebf1720d69b3a795e8f4787055537837';;
- openwrt-amd64) echo '7e2393a5d1fcf0a1cf7ad40952a6f056cb5f2588c22c081f0e80760204f88be2';;
- openwrt-arm64) echo '1047ce0482300057d069474d68f0216f07a3be399c319460dd43f54a30a6cd1a';;
- openwrt-armv7) echo '0c2862b6365f87a3e50bd2b6c0165ad46bc189178177fa6fb90355016ced7c68';;
- openwrt-mips) echo '21e490e36a5d3b9b5f95f06d28d88c3a7598eb0ee8ae27367c8920d9ae60c39e';;
- openwrt-mipsle) echo '69edf045d27f364ae9eda41497d5e5419c33ce7b79452b53a4427eb002334b25';;
+ keenetic-arm64) echo '16d595b35ec6ab3363d8c0bd19f3e59075be8cb669db052019f0ebecb00c064d';;
+ keenetic-mips) echo '4b5d9eed6ad0d972e41d9049483e4f2b99680057edd29e01fb35f56cbc5acada';;
+ keenetic-mipsle) echo '2692799a082e240bb36b006b8fb7e0d42e245a87bdaadea11bbbe326c7b2ae47';;
+ openwrt-amd64) echo '0165e5b90902669f9bbf8521408ca1361f287468a2f617643a9ea15427ee8f5e';;
+ openwrt-arm64) echo '0eda115eff1cd67636f28832ae161d98f71655959a2c034272d8c88d37fbf090';;
+ openwrt-armv7) echo '24a556e70cdd8d090acad8c98c4f21ea1c4f916a01a7f1c8c511fd3f5953538d';;
+ openwrt-mips) echo '5db0ccd4a7d3f903994826df6a5dc6e29fd1bce6ff779f5c3925f32b2c2d4999';;
+ openwrt-mipsle) echo 'da4aea7b9539a57c386e3035dcf55de4bb6078590f55455cf1c99bfb4b4599b8';;
  *) die 'для этой платформы и архитектуры нет пакета';;
 esac)
 lan=${SDM_LAN_IP:-${1:-}}
