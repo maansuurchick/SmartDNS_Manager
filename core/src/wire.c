@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "core.h"
+#include <arpa/inet.h>
 #include <string.h>
 
 uint16_t dns_u16(const uint8_t *p) { return (uint16_t)((unsigned)p[0] << 8 | p[1]); }
@@ -135,4 +136,37 @@ size_t dns_udp_limit(const uint8_t *packet,size_t length) {
         pos+=10+size;
     }
     return 512;
+}
+
+bool dns_public_address(const char *s) {
+  static const struct {
+    const char *ip;
+    unsigned bits;
+  } denied[] = {{"0.0.0.0", 8},     {"10.0.0.0", 8},      {"100.64.0.0", 10},
+                {"127.0.0.0", 8},   {"169.254.0.0", 16},  {"172.16.0.0", 12},
+                {"192.0.0.0", 24},  {"192.0.2.0", 24},    {"192.168.0.0", 16},
+                {"198.18.0.0", 15}, {"198.51.100.0", 24}, {"203.0.113.0", 24},
+                {"224.0.0.0", 4},   {"240.0.0.0", 4},     {"::", 96},
+                {"64:ff9b::", 96},  {"64:ff9b:1::", 48},  {"100::", 64},
+                {"2001::", 23},     {"2001:db8::", 32},   {"2002::", 16},
+                {"3fff::", 20},     {"fc00::", 7},        {"fe80::", 10},
+                {"ff00::", 8}};
+  uint8_t address[16], net[16];
+  int family = inet_pton(AF_INET, s, address) == 1 ? AF_INET : AF_INET6;
+  if (family == AF_INET6 && inet_pton(family, s, address) != 1)
+    return false;
+  if (family == AF_INET6 &&
+      !memcmp(address, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12)) {
+    char v4[16];
+    inet_ntop(AF_INET, address + 12, v4, sizeof(v4));
+    return dns_public_address(v4);
+  }
+  for (size_t i = 0; i < sizeof(denied) / sizeof(*denied); i++)
+    if (inet_pton(family, denied[i].ip, net) == 1) {
+      unsigned bytes = denied[i].bits / 8, bits = denied[i].bits % 8;
+      if (!memcmp(address, net, bytes) &&
+          (!bits || ((address[bytes] ^ net[bytes]) >> (8 - bits)) == 0))
+        return false;
+    }
+  return true;
 }

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "providers": [
+    {"id": "comss", "name": "Comss.one", "url": "https://dns.comss.one/dns-query"},
+    {"id": "dns-ai", "name": "DNS-AI", "url": "https://dns.dns-ai.ru/dns-query"},
+    {"id": "geohide-eu", "name": "GeoHide EU", "url": "https://eu.geohide.ru/dns-query"},
+    {"id": "astracat", "name": "AstraCat", "url": "https://dns.astracat.ru/dns-query"},
+    {"id": "magicdns", "name": "MagicDNS", "url": "https://dns.magicdns.ru/dns-query"},
+    {"id": "dagami", "name": "Dagami", "url": "https://dns.dagami.ru/dns-query"}
+  ]
+}

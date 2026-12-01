@@ -45,7 +45,7 @@ def build(architecture, dependency_root):
     shutil.copyfile(build_dir / "smartdns-core", output / "smartdns-core")
     shutil.copyfile(build_dir / "test_telemetry_memory", output / "test_telemetry_memory")
     (output / "test_telemetry_memory").chmod(0o755)
-    for check in ("test_dns_restore","test_install_flow"):
+    for check in ("test_dns_restore","test_install_flow","test_ai_dns"):
         shutil.copyfile(build_dir / check,output / check)
         (output / check).chmod(0o755)
     binary = output / "smartdns-core"

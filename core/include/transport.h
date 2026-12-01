@@ -21,7 +21,7 @@ struct upstream {
     size_t address_count;
     uint64_t address_expires, last_used;
     struct upstream_health health;
-    bool short_idle;
+    bool short_idle, public_only;
 };
 struct bootstrap_servers {
     const char **addresses;

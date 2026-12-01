@@ -467,6 +467,8 @@ int m_recover(struct manager *m) {
   return r;
 }
 int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
+  if (p->ai_profiles && m_ai_apply_ready(m, p->ai_profiles))
+    return -1;
   char existing_path[4096];
   m_path(m, existing_path, "active.hosts");
   size_t existing_size = 0;

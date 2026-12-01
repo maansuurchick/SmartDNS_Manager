@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(smartdns_core VERSION 0.7.4 LANGUAGES C)
+project(smartdns_core VERSION 0.8.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -36,6 +36,11 @@ add_executable(smartdns-core src/main.c)
 target_link_libraries(smartdns-core PRIVATE smartdns_transport smartdns_telemetry)
 find_package(Threads REQUIRED)
 file(GLOB MANAGER_ASSET_INPUTS CONFIGURE_DEPENDS ../manager/web/*)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-certs.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../manager/dns-ai-providers.json
+            ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c smartdns_ai_catalog
+    DEPENDS ../manager/dns-ai-providers.json ../scripts/embed-certs.py)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-assets.py
             ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c ${PROJECT_VERSION}
@@ -43,7 +48,8 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
 target_sources(smartdns-core PRIVATE ../manager/src/util.c ../manager/src/rules.c
     ../manager/src/net.c ../manager/src/operations.c ../manager/src/api.c
     ../manager/src/routes.c ../manager/src/server.c ../manager/src/install.c ../manager/src/tasks.c ../manager/src/dns_restore.c
-    ../manager/src/update.c ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c ${CMAKE_CURRENT_BINARY_DIR}/update_key.c)
+    ../manager/src/update.c ../manager/src/ai_dns.c ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
+    ${CMAKE_CURRENT_BINARY_DIR}/update_key.c ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c)
 target_include_directories(smartdns-core PRIVATE ../manager/include)
 target_link_libraries(smartdns-core PRIVATE Threads::Threads)
 enable_testing()
@@ -66,3 +72,9 @@ target_compile_options(test_install_flow PRIVATE -UNDEBUG -ffunction-sections -f
 target_link_options(test_install_flow PRIVATE -Wl,--gc-sections)
 target_link_libraries(test_install_flow PRIVATE smartdns_transport smartdns_telemetry Threads::Threads)
 add_test(NAME install_flow COMMAND test_install_flow)
+add_executable(test_ai_dns tests/test_ai_dns.c ../manager/src/util.c ../manager/src/net.c)
+target_include_directories(test_ai_dns PRIVATE ../manager/include)
+target_compile_options(test_ai_dns PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+target_link_options(test_ai_dns PRIVATE -Wl,--gc-sections)
+target_link_libraries(test_ai_dns PRIVATE smartdns_transport smartdns_telemetry Threads::Threads)
+add_test(NAME ai_dns COMMAND test_ai_dns)

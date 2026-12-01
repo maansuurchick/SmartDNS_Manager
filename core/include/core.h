@@ -7,6 +7,7 @@
 
 #define DNS_MAX_PACKET 65535
 #define DNS_MAX_NAME 254
+#define DNS_AI_PROFILE_COUNT 8
 
 struct dns_question {
     char name[DNS_MAX_NAME];
@@ -25,6 +26,7 @@ int dns_age(uint8_t *packet, size_t length, uint32_t age, uint32_t *ttl);
 int dns_validate(const uint8_t *packet,size_t length);
 size_t dns_udp_limit(const uint8_t *packet,size_t length);
 bool dns_service_marker(const char *name);
+bool dns_public_address(const char *address);
 
 struct host_row {
     char *name;
@@ -42,6 +44,8 @@ struct host_table {
     size_t meta_count;
     char *text;
     bool local_disabled;
+    unsigned ai_profiles;
+    char *ai_routes[DNS_AI_PROFILE_COUNT];
 };
 int hosts_load(const char *path, struct host_table *out, char *error, size_t capacity);
 void hosts_free(struct host_table *table);

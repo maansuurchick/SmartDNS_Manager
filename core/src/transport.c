@@ -348,7 +348,8 @@ static int doh_exchange(struct upstream *s,const uint8_t *query,size_t size,
 }
 
 static void append_lookup_addresses(const uint8_t *wire,size_t size,
-                                    char found[16][INET6_ADDRSTRLEN],size_t *count,uint32_t *ttl) {
+                                    char found[16][INET6_ADDRSTRLEN],size_t *count,uint32_t *ttl,
+                                    bool public_only) {
     struct dns_question q; if (dns_question(wire,size,&q)) return;
             size_t pos=q.end;
             for (unsigned j=0;j<dns_u16(wire+6);j++) {
@@ -358,7 +359,8 @@ static void append_lookup_addresses(const uint8_t *wire,size_t size,
                 uint32_t record_ttl=dns_u32(wire+pos+4);
                 pos+=10; if (pos+length>size) break;
                 if (((type==1 && length==4) || (type==28 && length==16)) &&
-                    inet_ntop(type==1 ? AF_INET : AF_INET6,wire+pos,ip,sizeof(ip))) {
+                    inet_ntop(type==1 ? AF_INET : AF_INET6,wire+pos,ip,sizeof(ip)) &&
+                    (!public_only || dns_public_address(ip))) {
                     bool duplicate=false;
                     for (size_t k=0;k<*count;k++) duplicate|=!strcmp(found[k],ip);
                     if (!duplicate && *count<16) { strcpy(found[(*count)++],ip); if (record_ttl<*ttl) *ttl=record_ttl; }
@@ -370,6 +372,7 @@ static void append_lookup_addresses(const uint8_t *wire,size_t size,
 static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *boot,uint64_t deadline) {
     uint8_t numeric[16];
     if (inet_pton(AF_INET,s->host,numeric)==1 || inet_pton(AF_INET6,s->host,numeric)==1) {
+        if (s->public_only && !dns_public_address(s->host)) return -1;
         strcpy(s->addresses[0],s->host); s->address_count=1; return 0;
     }
     uint64_t now=dns_now_ms();
@@ -414,7 +417,7 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
             if ((dns_u16(wire+2)&0x0200) &&
                 bootstrap_tcp(servers[i],questions[family],question_size[family],wire,&size,expires)) continue;
             answered[family]=true;
-            append_lookup_addresses(wire,size,found,&count,&ttl);
+            append_lookup_addresses(wire,size,found,&count,&ttl,s->public_only);
         }
         if (answered[0] && answered[1]) break;
         if (count && expires>dns_now_ms()+200) expires=dns_now_ms()+200;
@@ -431,7 +434,7 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
                 if(slice>500)slice=500;
                 uint64_t attempt=dns_now_ms()+slice;if(attempt>deadline)attempt=deadline;
                 if(!bootstrap_tcp(boot->addresses[i],questions[family],question_size[family],wire,&size,attempt)) {
-                    append_lookup_addresses(wire,size,found,&count,&ttl);
+                    append_lookup_addresses(wire,size,found,&count,&ttl,s->public_only);
                     break;
                 }
             }

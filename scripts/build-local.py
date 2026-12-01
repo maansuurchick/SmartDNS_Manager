@@ -2,7 +2,7 @@
 """Local-only build: no GitHub mutations or remote artifact uploads."""
 import argparse, hashlib, io, json, os, pathlib, shutil, subprocess, sys, tarfile, tempfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-VERSION='0.7.4'
+VERSION='0.8.0'
 DIST=ROOT/('dist-v'+VERSION); WORK=ROOT/'work'/'build'
 TARGETS={'keenetic':['arm64','mipsle','mips'],'openwrt':['arm64','armv7','mipsle','mips','amd64']}
 KEY = os.environ.get('SDM_RELEASE_SIGNING_KEY')
@@ -99,7 +99,7 @@ def package():
             archive(path,files)
             if KEY:
                 sign_archive(path)
-    archive(DIST/'smartdns-manager-v0.7.4-source.tar.gz',list(source_files()))
+    archive(DIST/'smartdns-manager-v0.8.0-source.tar.gz',list(source_files()))
     checksums()
 def checksums():
     sums={p.name:sha(p.read_bytes()) for p in sorted(DIST.glob('*.tar.gz'))}
@@ -108,7 +108,7 @@ def verify():
     recorded={line.split('  ',1)[1]:line.split('  ',1)[0] for line in (DIST/'SHA256SUMS').read_text().splitlines() if '  ' in line}
     for p in DIST.glob('*.tar.gz'):
         if recorded.get(p.name)!=sha(p.read_bytes()):raise RuntimeError(f'Outer SHA256 mismatch: {p.name}')
-    expected={f'smartdns-manager-v0.7.4-{p}-{a}.tar.gz':(p,a) for p,arches in TARGETS.items() for a in arches}
+    expected={f'smartdns-manager-v0.8.0-{p}-{a}.tar.gz':(p,a) for p,arches in TARGETS.items() for a in arches}
     report=[]
     signed_for_runtime = []
     for name,(platform,arch) in expected.items():
@@ -145,13 +145,13 @@ def verify():
             if subprocess.run([*verifier, fixture]).returncode != 1:
                 raise ValueError('Runtime must reject a modified signed archive')
     (DIST/'build-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-    with tarfile.open(DIST/'smartdns-manager-v0.7.4-source.tar.gz','r:gz') as t:
+    with tarfile.open(DIST/'smartdns-manager-v0.8.0-source.tar.gz','r:gz') as t:
         for member in t.getmembers():
             if member.isfile():
                 if member.name.startswith('/') or '..' in pathlib.PurePosixPath(member.name).parts:raise RuntimeError('Unsafe source tar path')
                 p=ROOT/member.name
                 if not p.is_file() or sha(p.read_bytes())!=sha(t.extractfile(member).read()):raise RuntimeError(f'Source archive differs: {member.name}')
-    md=['# SmartDNS Manager 0.7.4', '',
+    md=['# SmartDNS Manager 0.8.0', '',
         'Пакеты содержат DNS и панель на C11, службы, установщики, начальный HOSTS и лицензионные уведомления.', '',
         '| Архив | МиБ | SHA-256 |','|---|---:|---|']
     md.extend(f"| [{r['file']}]({r['file']}) | {r['size']/1048576:.2f} | `{r['sha256']}` |" for r in report)

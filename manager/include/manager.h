@@ -27,16 +27,19 @@ struct manager {
   int lockfd;
   bool resident;
   char error[512];
-  ino_t view_inode;
+  ino_t view_inode, ai_snapshot_inode;
   off_t view_size;
   time_t view_time;
   int domains, wildcards, ips;
+  unsigned ai_checking, ai_applied;
+  bool ai_polled;
   char marker[DNS_MAX_NAME];
 };
 struct preview {
   J *entries, *owners, *conflicts, *assignments, *groups, *exclusions, *diff;
   struct buffer hosts;
   char hash[65];
+  unsigned ai_profiles;
 };
 struct response {
   int status;
@@ -79,6 +82,12 @@ J *m_router_resources(void);
 J *m_default(void);
 int m_validate(struct manager *, J *);
 int m_interval_minutes(J *settings);
+J *m_ai_group_profiles(J *);
+bool m_ai_url(const char *);
+J *m_ai_status(struct manager *);
+int m_ai_apply_ready(struct manager *, unsigned);
+void m_ai_tick(struct manager *);
+int m_ai_scan_main(int, char **);
 time_t m_next_source_check(J *config, J *source, J *state);
 J *m_parse_hosts(struct manager *, const char *, size_t, bool, const char *,
                  J **);
@@ -110,6 +119,8 @@ int m_fetch(struct manager *, const char *, J *, bool, struct buffer *, J **);
 int m_source_url(const char *, struct upstream *);
 int m_https(struct manager *, const char *, const char *, bool, struct buffer *,
             int *);
+int m_https_probe(struct manager *, const char *, const char *, uint64_t,
+                  struct buffer *, int *, bool *);
 J *m_check_ip(struct manager *, const char *, const char *);
 J *m_diagnose(struct manager *, const char *, const char *);
 int m_select_ips(struct manager *);

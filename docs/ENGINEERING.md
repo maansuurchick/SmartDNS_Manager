@@ -31,7 +31,7 @@ Go нужен только для сетевых тестов. При перво
 python3 scripts/engineering.py fast
 ```
 
-Он проверяет синтаксис JavaScript и семи shell-скриптов поставки, пересобирает amd64, запускает четыре теста CTest и сценарии панели/API. На Windows его можно запустить командой `wsl -d Ubuntu-24.04 --exec python3 scripts/engineering.py fast`.
+Он проверяет синтаксис JavaScript и семи shell-скриптов поставки, пересобирает amd64, запускает CTest и сценарии панели/API. На Windows его можно запустить командой `wsl -d Ubuntu-24.04 --exec python3 scripts/engineering.py fast`.
 
 Полный профиль из свежего клона с Go из `PATH`:
 

@@ -247,7 +247,7 @@ static void *http_worker(void *context) {
 }
 static void *scheduler(void *context) {
   struct manager *m = context;
-  uint64_t next = 0;
+  uint64_t next = 0, ai_next = 0;
   while (!m->stop) {
     if (dns_now_ms() >= next) {
       next = dns_now_ms() + 60000;
@@ -271,6 +271,10 @@ static void *scheduler(void *context) {
         json_object_put(sources);
       }
       pthread_mutex_unlock(&m->lock);
+    }
+    if (!m->stop && dns_now_ms() >= ai_next) {
+      m_ai_tick(m);
+      ai_next = dns_now_ms() + 5000;
     }
     struct timespec wait = {0, 200000000};
     nanosleep(&wait, NULL);
@@ -401,6 +405,8 @@ static int serve(struct manager *m) {
 }
 int manager_main(int argc, char **argv) {
   const char *mode = argc > 1 ? argv[1] : "serve";
+  if (!strcmp(mode, "ai-dns-scan"))
+    return m_ai_scan_main(argc, argv);
   if (!strcmp(mode, "web-update") || !strcmp(mode, "web-uninstall") ||
       !strcmp(mode, "verify-update-package"))
     return m_update_main(argc, argv);

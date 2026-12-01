@@ -3,6 +3,7 @@
 #include "cache.h"
 #include "transport.h"
 #include "telemetry.h"
+#include "manager.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
@@ -20,7 +21,6 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <locale.h>
-extern int manager_main(int,char **);
 
 /* C11 DNS service. */
 static _Atomic bool stopping, reloading;
@@ -38,6 +38,7 @@ static void signal_handler(int signal) {
 }
 struct group_health {
     char *url, *key;
+    bool public_only;
     struct upstream_health status;
 };
 struct configuration {
@@ -259,6 +260,23 @@ static struct group_health *find_group_server(struct group_health *list,size_t c
     for (size_t i=0;i<count;i++) if (!strcmp(list[i].key,key)) return &list[i];
     return NULL;
 }
+static void load_ai_routes(const char *hosts_path, struct host_table *hosts) {
+    if (!hosts->local_disabled || !hosts->ai_profiles) return;
+    char path[4128];
+    int n = snprintf(path, sizeof(path), "%s.dns-ai.json", hosts_path);
+    if (n < 0 || (size_t)n >= sizeof(path)) return;
+    size_t size;
+    char *text = m_read(path, 16384, &size);
+    J *state = text && !memchr(text, 0, size) ? m_json_parse(text) : NULL;
+    free(text);
+    for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
+        if (!(hosts->ai_profiles & (1U << i))) continue;
+        char key[] = {(char)('0' + i), 0};
+        const char *endpoint = m_str(m_get(state, key), "url");
+        if (m_ai_url(endpoint)) hosts->ai_routes[i] = strdup(endpoint);
+    }
+    if (state) json_object_put(state);
+}
 /* Reconcile with the applied snapshot. Keep counters for endpoints that survive reload. */
 static int update_group_servers(struct configuration *c,const struct host_table *hosts) {
     struct group_health *next=NULL;
@@ -266,14 +284,21 @@ static int update_group_servers(struct configuration *c,const struct host_table 
     if (hosts->local_disabled && !c->gateway_mode) {
         for (size_t i=0;i<hosts->meta_count && count<64;i++) {
             const struct host_meta *meta=&hosts->meta[i];
+            const char *url = meta->kind == 'u' ? meta->value :
+                              meta->kind == 'a' ? hosts->ai_routes[*meta->value - '0'] : NULL;
             struct upstream parsed;
-            if (meta->kind!='u' || upstream_init(&parsed,meta->value)) continue;
+            if (!url || upstream_init(&parsed,url)) continue;
             char key[2048];
             server_key(&parsed,key);
-            if (find_group_server(next,count,key)) continue;
+            struct group_health *duplicate=find_group_server(next,count,key);
+            if (duplicate) {
+                duplicate->public_only |= meta->kind == 'a';
+                continue;
+            }
             if (!next && !(next=calloc(64,sizeof(*next)))) return -1;
             next[count].key=strdup(key);
-            next[count].url=strdup(meta->value);
+            next[count].url=strdup(url);
+            next[count].public_only=meta->kind == 'a';
             if (!next[count].key || !next[count].url) {
                 free_group_servers(next,count+1);
                 return -1;
@@ -286,7 +311,8 @@ static int update_group_servers(struct configuration *c,const struct host_table 
     for (size_t i=0;i<count;i++) {
         struct group_health *previous=find_group_server(c->group_servers,c->group_server_count,next[i].key);
         if (previous) next[i].status=previous->status;
-        if (!changed && strcmp(c->group_servers[i].url,next[i].url)) changed=true;
+        if (!changed && (strcmp(c->group_servers[i].url,next[i].url) ||
+                         c->group_servers[i].public_only != next[i].public_only)) changed=true;
     }
     free_group_servers(c->group_servers,c->group_server_count);
     c->group_servers=next;
@@ -360,9 +386,9 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
     return -1;
 }
 static int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query,
-                          size_t size, uint8_t *answer, size_t *length) {
+                          size_t size, uint8_t *answer, size_t *length, bool public_only) {
     struct upstream *server = c->route_server;
-    if (!server || strcmp(server->url, endpoint)) {
+    if (!server || strcmp(server->url, endpoint) || server->public_only != public_only) {
         if (!server) {
             server = malloc(sizeof(*server));
             if (!server) return -1;
@@ -376,6 +402,7 @@ static int route_exchange(struct configuration *c, const char *endpoint, uint8_t
             return -1;
         }
         server->short_idle = true;
+        server->public_only = public_only;
     }
     struct bootstrap_servers boot = {c->bootstrap_addresses, c->bootstrap_count};
     c->last_upstream = server->url;
@@ -406,6 +433,7 @@ static int resolve(struct configuration *c, struct host_table *hosts,
     struct dns_question parsed;
     if (dns_question(query,size,&parsed) || dns_validate(query,size) || (dns_u16(query+2)&0xf800)) return -1;
     char endpoint[sizeof(c->upstream_copy)] = "";
+    bool group_route = false, auto_route = false;
     pthread_rwlock_rdlock(&hosts_lock);
     const char *exclusion=hosts->local_disabled ? NULL : hosts_exclusion(hosts,parsed.name);
     if (exclusion) {
@@ -446,6 +474,8 @@ static int resolve(struct configuration *c, struct host_table *hosts,
         const char *group = NULL;
         const char *url = hosts_route(hosts, parsed.name, &group);
         if (url) {
+            group_route = true;
+            auto_route = hosts_metadata(hosts, group, 'a') != NULL;
             snprintf(endpoint, sizeof(endpoint), "%s", url);
             snprintf(c->group_copy, sizeof(c->group_copy), "%s", group);
             c->last_group = c->group_copy;
@@ -464,9 +494,10 @@ static int resolve(struct configuration *c, struct host_table *hosts,
     pthread_rwlock_unlock(&hosts_lock);
     if (cached) { c->last_path="cache"; return 0; }
     int result;
-    if (*endpoint) {
+    if (group_route) {
         c->last_path = "group";
-        result = route_exchange(c, endpoint, query, size, answer, length);
+        if (!*endpoint) return -1;
+        result = route_exchange(c, endpoint, query, size, answer, length, auto_route);
         goto done;
     }
     if (c->gateway_mode) {
@@ -711,6 +742,17 @@ static void handle_control(int listener,struct configuration *c,struct configura
         for (size_t i=0;i<c->group_server_count;i++)
             append_server_health(servers,c->group_servers[i].url,"group",&c->group_servers[i].status);
         pthread_mutex_unlock(&health_lock);
+    } else if (!strcmp(method,"GET") && !strcmp(target,"/ai-profiles")) {
+        result=json_object_new_object();
+        pthread_rwlock_rdlock(&hosts_lock);
+        unsigned profiles=hosts->local_disabled && !c->gateway_mode ? hosts->ai_profiles : 0;
+        json_number(result,"profiles",profiles);
+        for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+            if (!(profiles & (1U << i)) || !hosts->ai_routes[i]) continue;
+            char key[]={(char)('0'+i),0};
+            json_string(result,key,hosts->ai_routes[i]);
+        }
+        pthread_rwlock_unlock(&hosts_lock);
     } else if (!strcmp(method,"GET") && !strcmp(target,"/ping")) {
         result=json_object_new_object();
         json_object_object_add(result,"running",json_object_new_boolean(true));
@@ -1024,6 +1066,7 @@ static void *worker_run(void *opaque) {
                 pthread_mutex_lock(&health_lock);
                 bool ready=root->group_revision==job.group_revision && job.index<root->group_server_count &&
                            !upstream_init(&group,root->group_servers[job.index].url);
+                if (ready) group.public_only=root->group_servers[job.index].public_only;
                 pthread_mutex_unlock(&health_lock);
                 if (!ready) continue;
                 server=&group;
@@ -1125,6 +1168,7 @@ int main(int argc,char **argv) {
     if (hosts_load(config->hosts,&hosts,error,sizeof(error))) {
         fprintf(stderr,"HOSTS: %s\n",error); config_free(config); free(config); return 1;
     }
+    if (!config->gateway_mode) load_ai_routes(config->hosts,&hosts);
     if (update_group_servers(config,&hosts)<0) {
         fputs("cannot allocate group DNS status\n",stderr);
         hosts_free(&hosts); config_free(config); free(config); transport_cleanup(); return 1;
@@ -1185,6 +1229,7 @@ int main(int argc,char **argv) {
             struct host_table replacement={0};
             if (hosts_load(config->hosts,&replacement,error,sizeof(error))) fprintf(stderr,"reload rejected: %s\n",error);
             else {
+                if (!config->gateway_mode) load_ai_routes(config->hosts,&replacement);
                 int groups_changed=update_group_servers(config,&replacement);
                 if (groups_changed<0) {
                     fputs("reload rejected: cannot allocate group DNS status\n",stderr);

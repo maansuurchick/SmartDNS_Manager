@@ -624,6 +624,8 @@ void m_route(struct manager *m, const char *method, const char *target,
     m_text(data, "marker", m->marker);
   } else if (!strcmp(method, "GET") && !strcmp(path, "/api/config"))
     data = m_copy(m->config);
+  else if (!strcmp(method, "GET") && !strcmp(path, "/api/ai-dns"))
+    data = m_ai_status(m);
   else if (!strcmp(method, "PUT") && !strcmp(path, "/api/config")) {
     char file[4096];
     m_path(m, file, "config.json");

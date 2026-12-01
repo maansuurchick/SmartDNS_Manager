@@ -1,0 +1,184 @@
+/* SPDX-License-Identifier: MIT */
+#include "manager.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int fake_dns(struct upstream *, const struct bootstrap_servers *, const char *,
+                    const uint8_t *, size_t, uint8_t[DNS_MAX_PACKET], size_t *, uint64_t);
+static int fake_https(struct manager *, const char *, const char *, uint64_t,
+                      struct buffer *, int *, bool *);
+static int fake_exec(const char *, char *const[], struct buffer *, unsigned);
+static J *fake_ipc(struct manager *, const char *, const char *, J *);
+static J *fake_profile(struct manager *);
+#define upstream_exchange fake_dns
+#define m_https_probe fake_https
+#define m_exec fake_exec
+#define m_ipc fake_ipc
+#define m_profile fake_profile
+#include "../../manager/src/ai_dns.c"
+#undef upstream_exchange
+#undef m_https_probe
+#undef m_exec
+#undef m_ipc
+#undef m_profile
+
+static const char fast[] = "https://fast.example.net/dns-query";
+static const char full[] = "https://full.example.net/dns-query";
+static const char reserve[] = "https://reserve.example.net/dns-query";
+static unsigned ipv6_checks, scans, reloads;
+static bool full_down, reserve_down, ipv6_only, ipv6_block;
+static const char *running_url = "";
+
+static int fake_dns(struct upstream *server, const struct bootstrap_servers *boot, const char *ca,
+                    const uint8_t *query, size_t size, uint8_t wire[DNS_MAX_PACKET],
+                    size_t *length, uint64_t deadline) {
+    (void)boot; (void)ca; (void)deadline;
+    struct dns_question question;
+    assert(server->public_only && !dns_question(query, size, &question));
+    bool v6 = question.type == 28;
+    if (v6) ipv6_checks++;
+    bool first = !strcmp(server->url, fast), preferred = !strcmp(server->url, full);
+    if ((first && !strcmp(question.name, "generativelanguage.googleapis.com")) ||
+        (preferred && full_down) || (!first && !preferred && reserve_down) || (ipv6_only && !v6))
+        return -1;
+    memcpy(wire, query, size);
+    dns_put16(wire + 2, 0x8180);
+    dns_put16(wire + 6, 1);
+    dns_put16(wire + size, 0xc00c);
+    dns_put16(wire + size + 2, question.type);
+    dns_put16(wire + size + 4, 1);
+    dns_put32(wire + size + 6, 60);
+    dns_put16(wire + size + 10, v6 ? 16 : 4);
+    assert(inet_pton(v6 ? AF_INET6 : AF_INET, v6 ? "2606:4700:4700::1111" : "1.1.1.1",
+                      wire + size + 12) == 1);
+    *length = size + 12 + (v6 ? 16 : 4);
+    server->health.latency_ms = first ? 1 : preferred ? 10 : 30;
+    return 0;
+}
+
+static int fake_https(struct manager *m, const char *url, const char *ip, uint64_t end,
+                      struct buffer *body, int *status, bool *challenge) {
+    (void)m; (void)end;
+    assert(m_public(ip));
+    if (strstr(url, "/cdn-cgi/trace")) {
+        *status = 200;
+        const char *text = ipv6_block && strchr(ip, ':') ? "loc=RU\n" : "loc=DE\n";
+        assert(!m_buffer(body, text, strlen(text)));
+    } else if (strstr(url, "generativelanguage.googleapis.com")) {
+        *status = 400;
+        assert(!m_buffer(body, "API_KEY_INVALID", 15));
+    } else {
+        assert(!body);
+        *status = 403;
+        *challenge = true;
+        if (strstr(url, "gemini.google.com")) *status = 200;
+    }
+    return 0;
+}
+
+static int fake_exec(const char *path, char *const args[], struct buffer *out, unsigned limit) {
+    assert(!strcmp(path, "/proc/self/exe") && !strcmp(args[1], "ai-dns-scan") &&
+           !strcmp(args[4], "7") && limit == AI_SCAN_SECONDS);
+    scans++;
+    J *row = json_object_new_object();
+    m_text(row, "url", full);
+    m_text(row, "phase", "ready");
+    m_num(row, "next", time(NULL) + 1800);
+    const char *data = json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN);
+    int result = m_buffer(out, data, strlen(data));
+    json_object_put(row);
+    return result;
+}
+
+static J *fake_ipc(struct manager *m, const char *method, const char *path, J *body) {
+    (void)m; (void)method; (void)body;
+    J *reply = json_object_new_object();
+    if (!strcmp(path, "/ai-profiles")) {
+        m_num(reply, "profiles", 1U << 7);
+        m_text(reply, "7", running_url);
+    } else {
+        assert(!strcmp(path, "/reload"));
+        reloads++;
+        running_url = full;
+    }
+    return reply;
+}
+
+static J *fake_profile(struct manager *m) {
+    (void)m;
+    return m_json_parse("{\"mode\":\"normal\"}");
+}
+
+int main(void) {
+    struct manager m = {0};
+    struct bootstrap_servers boot = {0};
+    uint8_t *wire = malloc(DNS_MAX_PACKET);
+    assert(wire);
+    J *catalog = m_json_parse("{\"schema\":1,\"providers\":["
+        "{\"id\":\"fast\",\"name\":\"Fast\",\"url\":\"https://fast.example.net/dns-query\"},"
+        "{\"id\":\"full\",\"name\":\"Full\",\"url\":\"https://full.example.net/dns-query\"},"
+        "{\"id\":\"reserve\",\"name\":\"Reserve\",\"url\":\"https://reserve.example.net/dns-query\"}]}");
+    assert(catalog_valid(catalog) && !m_ai_url("https://127.0.0.1/dns-query") &&
+           !m_ai_url("https://example.net:8443/dns-query") && !m_ai_url("https://example.net/dns-query?x=1"));
+    assert(domain_profile("*.openai.com") == 1 && domain_profile("notopenai.com") == 0 &&
+           domain_profile("api.anthropic.com") == 2 && domain_profile("generativelanguage.googleapis.com") == 4);
+    assert(domain_profile("*.oaistatsig.com") == 1 && domain_profile("cdn.openaimerge.com") == 1 &&
+           domain_profile("bridge.claudeusercontent.com") == 2 && domain_profile("gemini.gstatic.com") == 4 &&
+           domain_profile("cloudaicompanion.googleapis.com") == 4 && domain_profile("cloudcode-pa.googleapis.com") == 4 &&
+           domain_profile("accounts.google.com") == 0);
+    assert(http_evidence(AI_TRACE, 200, "loc=RU\n", false) == AI_BLOCKED &&
+           http_evidence(AI_TRACE, 200, "xloc=DE\n", false) == AI_UNKNOWN &&
+           http_evidence(AI_WEB, 403, "", true) == AI_UNKNOWN &&
+           http_evidence(AI_GOOGLE_API, 400, "location is not supported", false) == AI_BLOCKED);
+
+    J *row = scan(&m, 7, NULL, catalog, &boot, wire);
+    assert(!strcmp(m_str(row, "url"), full) && !strcmp(m_str(row, "phase"), "ready") && ipv6_checks);
+    full_down = true;
+    J *retry = scan(&m, 7, row, catalog, &boot, wire);
+    assert(!strcmp(m_str(retry, "url"), full) && !strcmp(m_str(retry, "phase"), "retry"));
+    json_object_put(row);
+    row = scan(&m, 7, retry, catalog, &boot, wire);
+    assert(!strcmp(m_str(row, "url"), reserve));
+    json_object_put(row);
+    reserve_down = true;
+    row = scan(&m, 7, retry, catalog, &boot, wire);
+    assert(!strcmp(m_str(row, "url"), full) && !strcmp(m_str(row, "phase"), "unavailable"));
+    json_object_put(row);
+    json_object_put(retry);
+    full_down = reserve_down = false;
+    ipv6_only = true;
+    row = scan(&m, 7, NULL, catalog, &boot, wire);
+    assert(!strcmp(m_str(row, "url"), full));
+    json_object_put(row);
+    ipv6_only = false;
+    ipv6_block = true;
+    row = scan(&m, 7, NULL, catalog, &boot, wire);
+    assert(!*m_str(row, "url"));
+    json_object_put(row);
+    json_object_put(catalog);
+    free(wire);
+
+    char directory[] = "/tmp/sdm-ai-test.XXXXXX";
+    assert(mkdtemp(directory));
+    snprintf(m.dir, sizeof(m.dir), "%s", directory);
+    assert(!pthread_mutex_init(&m.lock, NULL));
+    m.config = m_json_parse("{\"hosts_enabled\":false,\"groups\":["
+        "{\"id\":\"ai\",\"enabled\":true,\"ai_dns\":true}],"
+        "\"rule_groups\":{\"chatgpt.com\":\"ai\",\"*.claude.ai\":\"ai\",\"gemini.google.com\":\"ai\"}}");
+    assert(m_ai_apply_ready(&m, 1U << 7));
+    m_ai_tick(&m);
+    assert(!m_ai_apply_ready(&m, 1U << 7) && scans == 1 && reloads == 1);
+    m_ai_tick(&m);
+    assert(scans == 1 && reloads == 1);
+    J *status = m_ai_status(&m);
+    assert(!strcmp(m_str(m_get(status, "ai"), "phase"), "ready"));
+    json_object_put(status);
+    json_object_put(m.config);
+    pthread_mutex_destroy(&m.lock);
+    char path[4096];
+    m_path(&m, path, AI_STATE);
+    assert(!unlink(path) && !rmdir(directory));
+    return 0;
+}

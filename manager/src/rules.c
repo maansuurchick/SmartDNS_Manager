@@ -133,6 +133,13 @@ int m_validate(struct manager *m, J *c) {
   for (size_t i = 0; i < json_object_array_length(groups); i++) {
     J *g = json_object_array_get_idx(groups, i);
     const char *id = m_str(g, "id"), *name = m_str(g, "name");
+    J *ai = NULL;
+    if (json_object_is_type(g, json_type_object) &&
+        json_object_object_get_ex(g, "ai_dns", &ai) &&
+        !json_object_is_type(ai, json_type_boolean)) {
+      json_object_put(seen);
+      return m_error(m, "Неверный переключатель «Умный DNS-AI»");
+    }
     if (!m_id(id) || m_get(seen, id) || !*name || strlen(name) > 256) {
       json_object_put(seen);
       return m_error(m, "Неверная группа правил");
@@ -710,12 +717,21 @@ int m_preview(struct manager *m, struct preview *p) {
   bool local_disabled = hosts_enabled && !json_object_get_boolean(hosts_enabled);
   if (local_disabled) {
     m_printf(&p->hosts, "# smartdns-disable-local\n");
+    J *ai_profiles = m_ai_group_profiles(m->config);
     for (size_t i = 0; i < json_object_array_length(groups); i++) {
       J *group = json_object_array_get_idx(groups, i);
       const char *url = m_str(group, "dns");
-      if (m_bool(group, "enabled") && *url)
-        m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", m_str(group, "id"), url);
+      if (!m_bool(group, "enabled"))
+        continue;
+      const char *id = m_str(group, "id");
+      if (m_bool(group, "ai_dns")) {
+        unsigned profile = (unsigned)m_int(ai_profiles, id);
+        p->ai_profiles |= 1U << profile;
+        m_printf(&p->hosts, "# smartdns-group-ai %s %u\n", id, profile);
+      } else if (*url)
+        m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", id, url);
     }
+    if (ai_profiles) json_object_put(ai_profiles);
   }
   json_object_array_sort(p->exclusions, value_compare);
   for (size_t i = 0; i < json_object_array_length(p->exclusions); i++)

@@ -39,6 +39,7 @@ static bool valid_name(char *s) {
 }
 void hosts_free(struct host_table *table) {
     free(table->rows); free(table->meta); free(table->text);
+    for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) free(table->ai_routes[i]);
     memset(table, 0, sizeof(*table));
 }
 
@@ -85,11 +86,16 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
             if (!strcmp(token, "smartdns-group")) kind = 'g';
             if (!strcmp(token, "smartdns-exclude")) kind = 'e';
             if (!strcmp(token, "smartdns-group-dns")) kind = 'u';
+            if (!strcmp(token, "smartdns-group-ai")) kind = 'a';
             if (!kind) continue;
             char *name = strtok_r(NULL, " \t\r", &state);
             char *value = kind == 'e' ? "" : strtok_r(NULL, " \t\r", &state);
             if (!name || !value || !valid_name(name) ||
                 (kind == 'u' && strlen(value) >= 2048)) goto invalid;
+            if (kind == 'a') {
+                if (*value < '0' || *value >= '0' + DNS_AI_PROFILE_COUNT || value[1]) goto invalid;
+                if (*value != '0') t.ai_profiles |= 1U << (*value - '0');
+            }
             if (t.meta_count >= 600003) goto invalid;
             if (t.meta_count == meta_capacity) {
                 size_t next = meta_capacity ? meta_capacity * 2 : 128;
@@ -176,6 +182,12 @@ const char *hosts_exclusion(const struct host_table *t, const char *name) {
 const char *hosts_route(const struct host_table *t, const char *name, const char **group) {
     const struct host_meta *match = match_metadata(t, name, 'g');
     if (!match) return NULL;
+    const char *profile = hosts_metadata(t, match->value, 'a');
+    if (profile) {
+        *group = match->value;
+        const char *endpoint = t->ai_routes[*profile - '0'];
+        return endpoint ? endpoint : "";
+    }
     const char *endpoint = hosts_metadata(t, match->value, 'u');
     if (endpoint) *group = match->value;
     return endpoint;
