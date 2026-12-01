@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(smartdns_core VERSION 0.8.0 LANGUAGES C)
+project(smartdns_core VERSION 0.9.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -27,20 +27,23 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/update_key.c
             ${CMAKE_CURRENT_BINARY_DIR}/update_key.c smartdns_update_public_key
     DEPENDS ../packaging/update-public.pem ../scripts/embed-certs.py)
 pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2 libngtcp2_crypto_ossl)
+pkg_check_modules(HTTP3 REQUIRED IMPORTED_TARGET libnghttp3>=1.19)
 pkg_check_modules(JSON REQUIRED IMPORTED_TARGET json-c>=0.19)
 add_library(smartdns_telemetry src/telemetry.c)
 target_link_libraries(smartdns_telemetry PUBLIC smartdns_wire PkgConfig::JSON)
-add_library(smartdns_transport src/transport.c src/quic.c ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c)
-target_link_libraries(smartdns_transport PUBLIC smartdns_wire PkgConfig::QUIC OpenSSL::SSL OpenSSL::Crypto)
+add_library(smartdns_transport src/transport.c src/quic.c src/http3.c ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c)
+target_link_libraries(smartdns_transport PUBLIC smartdns_wire PkgConfig::QUIC PkgConfig::HTTP3 OpenSSL::SSL OpenSSL::Crypto)
+add_library(smartdns_puff STATIC ../third_party/puff/puff.c)
+target_include_directories(smartdns_puff INTERFACE ../third_party/puff)
 add_executable(smartdns-core src/main.c)
 target_link_libraries(smartdns-core PRIVATE smartdns_transport smartdns_telemetry)
 find_package(Threads REQUIRED)
 file(GLOB MANAGER_ASSET_INPUTS CONFIGURE_DEPENDS ../manager/web/*)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-certs.py
-            ${CMAKE_CURRENT_SOURCE_DIR}/../manager/dns-ai-providers.json
+            ${CMAKE_CURRENT_SOURCE_DIR}/../manager/dns-ai/seed.json
             ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c smartdns_ai_catalog
-    DEPENDS ../manager/dns-ai-providers.json ../scripts/embed-certs.py)
+    DEPENDS ../manager/dns-ai/seed.json ../scripts/embed-certs.py)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-assets.py
             ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c ${PROJECT_VERSION}
@@ -51,6 +54,7 @@ target_sources(smartdns-core PRIVATE ../manager/src/util.c ../manager/src/rules.
     ../manager/src/update.c ../manager/src/ai_dns.c ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     ${CMAKE_CURRENT_BINARY_DIR}/update_key.c ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c)
 target_include_directories(smartdns-core PRIVATE ../manager/include)
+target_link_libraries(smartdns-core PRIVATE smartdns_puff)
 target_link_libraries(smartdns-core PRIVATE Threads::Threads)
 enable_testing()
 add_executable(test_core tests/test_core.c)
@@ -72,7 +76,8 @@ target_compile_options(test_install_flow PRIVATE -UNDEBUG -ffunction-sections -f
 target_link_options(test_install_flow PRIVATE -Wl,--gc-sections)
 target_link_libraries(test_install_flow PRIVATE smartdns_transport smartdns_telemetry Threads::Threads)
 add_test(NAME install_flow COMMAND test_install_flow)
-add_executable(test_ai_dns tests/test_ai_dns.c ../manager/src/util.c ../manager/src/net.c)
+add_executable(test_ai_dns tests/test_ai_dns.c ../manager/src/util.c ../manager/src/net.c
+    ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c)
 target_include_directories(test_ai_dns PRIVATE ../manager/include)
 target_compile_options(test_ai_dns PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
 target_link_options(test_ai_dns PRIVATE -Wl,--gc-sections)

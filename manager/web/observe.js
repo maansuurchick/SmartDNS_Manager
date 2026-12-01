@@ -40,7 +40,8 @@ document.addEventListener('change',async e=>{
 });
 function ownerName(id){return id==='manual'?'Ручное правило':id==='active_hosts'?'Активный HOSTS (источник не записан в снимке)':cfg.sources.find(s=>s.id===id)?.name||id||'—'}
 async function runtimeRead(limit=50){const journal=page==='logs';runtimeState=await api(`runtime?limit=${limit}&offset=${journal?logOffset:0}&q=${encodeURIComponent(journal?logSearch:'')}&path=${encodeURIComponent(journal?logPath:'')}&summary=${page==='home'?1:0}`);return runtimeState}
-function upstreamTable(data){return table(['Сервер / протокол','Список','Доступность','Последний отклик','Последняя проверка','Ошибок / обменов'],(data.upstreams||[]).map(s=>`<tr><td class="mono server-name">${esc(s.server)}</td><td>${s.pool==='group'?'Группы':s.pool==='reserve'?'Резерв':'Основной'}</td><td><span class="badge ${s.state==='up'?'ok':s.state==='down'?'error':'warn'}">${s.state==='up'?'● Доступен':s.state==='down'?'● Недоступен':'○ Ещё не проверен'}</span>${s.last_error?`<div class="error-text">${esc(s.last_error)}</div>`:''}</td><td class="mono">${s.last_success?.startsWith('0001')?'—':ms(s.latency_ms)}<div class="muted">Успех: ${date(s.last_success)}</div></td><td>${date(s.checked)}<div class="muted">Последний отказ: ${date(s.last_failure)}</div></td><td class="mono">${num(s.failures)} / ${num(s.checks)}</td></tr>`).join(''))}
+const dnsTransportNames={doh3:'DoH3',doh:'DoH',doq:'DoQ',dot:'DoT'};
+function upstreamTable(data){return table(['Сервер / протокол','Список','Доступность','Последний отклик','Последняя проверка','Ошибок / обменов'],(data.upstreams||[]).map(s=>`<tr><td class="mono server-name">${esc(s.server)}${s.transport?`<div class="muted">${esc(dnsTransportNames[s.transport]||s.transport)}</div>`:''}</td><td>${s.pool==='group'?'Группы':s.pool==='reserve'?'Резерв':'Основной'}</td><td><span class="badge ${s.state==='up'?'ok':s.state==='down'?'error':'warn'}">${s.state==='up'?'● Доступен':s.state==='down'?'● Недоступен':'○ Ещё не проверен'}</span>${s.last_error?`<div class="error-text">${esc(s.last_error)}</div>`:''}</td><td class="mono">${s.last_success?.startsWith('0001')?'—':ms(s.latency_ms)}<div class="muted">Успех: ${date(s.last_success)}</div></td><td>${date(s.checked)}<div class="muted">Последний отказ: ${date(s.last_failure)}</div></td><td class="mono">${num(s.failures)} / ${num(s.checks)}${s.timeouts!==undefined?`<details class="muted"><summary>Подробности</summary>Успехов ${num(s.successes)} · тайм-аутов ${num(s.timeouts)}<br>TLS ${s.tls_verified?'подтверждён':'без подтверждения'}<br>${s.connected?'Соединение было открыто после обмена':'Открытое соединение не зафиксировано'}${s.reused?' · повторное использование':''}${s.connect_ms?'<br>Установка соединения '+ms(s.connect_ms):''}</details>`:''}</td></tr>`).join(''))}
 function queryRows(rows,compact=false){return rows.map(r=>`<tr><td class="mono">${new Date(r.time).toLocaleTimeString('ru-RU',{hour12:false})}${r.diagnostic?'<div class="muted">Проверка из панели</div>':''}</td><td><strong class="mono">${esc(r.domain)}</strong><div class="muted">${esc(r.type)}${!compact?' · '+esc(r.peer||'Локальная проверка'):''}</div></td><td>${pathBadge(r.path)}<div class="muted mono">${esc(r.rule||r.upstream||r.exclusion||'')}</div>${r.group?`<div class="muted">${esc(groupName(r.group))}</div>`:''}</td><td class="mono">${esc((r.answers||[]).join(', ')||r.rcode)}${r.error?`<div class="error-text">${esc(r.error)}</div>`:''}</td><td class="mono">${ms(r.milliseconds)}</td><td>${ob('Разобрать','explain',`data-domain="${esc(r.domain)}"`,'small')}</td></tr>`).join('')}
 const chartData=new WeakMap();
 const chartObserver=new ResizeObserver(entries=>{for(const {target} of entries)drawActivityChart(target)});
@@ -180,27 +181,40 @@ async function refreshDiagnosticStatistics(){
 }
 const aiGroupPresets = {
  'ai-chatgpt': {name:'ChatGPT', domains:[
-  'chatgpt.com', '*.chatgpt.com', 'openai.com', '*.openai.com',
+  'chatgpt.com', '*.chatgpt.com', 'chat.com', 'www.chat.com',
+  'openai.com', '*.openai.com',
   'oaistatic.com', '*.oaistatic.com', 'oaiusercontent.com', '*.oaiusercontent.com',
   'oaistatsig.com', '*.oaistatsig.com', 'cdn.openaimerge.com'
  ]},
  'ai-claude': {name:'Claude', domains:[
   'claude.ai', '*.claude.ai', 'claude.com', '*.claude.com',
-  'anthropic.com', '*.anthropic.com', 'claudeusercontent.com', '*.claudeusercontent.com'
+  'anthropic.com', '*.anthropic.com', 'claudeusercontent.com', '*.claudeusercontent.com',
+  'claude.app', '*.claude.app', '*.claudemcpcontent.com'
  ]},
  'ai-gemini': {name:'Gemini', domains:[
   'gemini.google.com', '*.gemini.google.com', 'gemini.google', '*.gemini.google',
   'bard.google.com', 'aistudio.google.com', 'gemini.gstatic.com',
   'generativelanguage.googleapis.com', 'alkalimakersuite-pa.clients6.google.com',
   'robinfrontend-pa.googleapis.com', 'proactivebackend-pa.googleapis.com',
-  'cloudaicompanion.googleapis.com', 'cloudcode-pa.googleapis.com'
+  'cloudaicompanion.googleapis.com', 'cloudcode-pa.googleapis.com',
+  'antigravity.google', '*.antigravity.google', 'antigravity.google.com', '*.antigravity.google.com',
+  'aicode.googleapis.com', 'daily-cloudcode-pa.googleapis.com', 'antigravity-unleash.goog',
+  'antigravity-cli-auto-updater-974169037036.us-central1.run.app',
+  'antigravity-hub-auto-updater-974169037036.us-central1.run.app',
+  'businessaicode.googleapis.com', 'businessaicode.mtls.googleapis.com',
+  'businessaicode.us.rep.googleapis.com', 'businessaicode.eu.rep.googleapis.com',
+  'aiplatform.googleapis.com', 'aiplatform.mtls.googleapis.com',
+  'aiplatform.us.rep.googleapis.com', 'aiplatform.eu.rep.googleapis.com',
+  'discoveryengine.googleapis.com', 'discoveryengine.mtls.googleapis.com',
+  'us-discoveryengine.googleapis.com', 'us-discoveryengine.mtls.googleapis.com',
+  'eu-discoveryengine.googleapis.com', 'eu-discoveryengine.mtls.googleapis.com'
  ]}
 };
 async function groupsPage(){const groups=cfg.groups||[],assignments=cfg.rule_groups||{};$('#content').innerHTML=`<div class="panel-head"><div><h2>Группы DNS-правил</h2><p class="muted">Назначайте доменам локальные записи или отдельный DNS.</p></div>${ob('＋ Создать группу','new-group','','primary')}</div>${hostsModeForm()}<section class="panel">
  <h2>Готовые группы</h2>
  <p class="muted">Домены сервисов и автоматический подбор DNS. Можно изменить список перед сохранением.</p>
  <div class="actions">${Object.entries(aiGroupPresets).map(([id,preset])=>ob(preset.name,'preset-group','data-id="'+id+'"')).join('')}</div>
-</section><div class="group-grid">${groups.map(g=>`<section class="panel"><div class="panel-head"><h2>${esc(g.name)}</h2><label class="group-switch"><input type="checkbox" data-group-toggle="${esc(g.id)}" aria-label="Включить группу ${esc(g.name)}" ${g.enabled?'checked':''}></label></div><div class="group-count">${Object.values(assignments).filter(id=>id===g.id).length}<small> правил</small></div><p class="muted mono">${esc(g.id)} · ${g.enabled?'Включена в настройках':'Отключена в настройках'}</p><p class="muted mono">${g.ai_dns?`<span data-ai-group="${esc(g.id)}">Умный DNS-AI · ожидание проверки</span>`:g.dns?'DNS: '+esc(g.dns):'Общий DNS'}</p><div class="group-domains">${Object.entries(assignments).filter(([,id])=>id===g.id).slice(0,8).map(([domain])=>`<span class="chip mono">${esc(domain)}</span>`).join('')||'<span class="muted">Правил пока нет</span>'}</div><div class="actions">${ob('Изменить','edit-group',`data-id="${esc(g.id)}"`)}${ob('Удалить','delete-group',`data-id="${esc(g.id)}"`,'danger')}</div></section>`).join('')||'<section class="panel empty">Создайте первую группу: например, «ИИ», «Работа» или «Игры».</section>'}</div><section class="panel"><h2>Группы из источников</h2><p class="muted">Состав по последней загруженной версии HOSTS. Чтобы изменения вступили в силу, примените HOSTS.</p><div id="imported-groups" class="group-grid"></div></section><section class="panel"><h2>Применение групп</h2><p class="muted">Сохраните настройки, затем просмотрите и примените изменения. В режиме HOSTS отключённые группы исключают свои домены из локальных подмен. В режиме DNS групп запросы из отключённых групп идут по общему списку.</p>${btn('Посмотреть и применить изменения','preview','primary')}</section>`;await Promise.all([renderImportedGroups(),refreshAiGroups()])}
+</section><div class="group-grid">${groups.map(g=>`<section class="panel"><div class="panel-head"><h2>${esc(g.name)}</h2><label class="group-switch"><input type="checkbox" data-group-toggle="${esc(g.id)}" aria-label="Включить группу ${esc(g.name)}" ${g.enabled?'checked':''}></label></div><div class="group-count">${Object.values(assignments).filter(id=>id===g.id).length}<small> правил</small></div><p class="muted mono">${esc(g.id)} · ${g.enabled?'Включена в настройках':'Отключена в настройках'}</p><p class="muted mono">${g.ai_dns?`<span data-ai-group="${esc(g.id)}">Умный DNS-AI · ожидание проверки</span>`:g.dns?'DNS: '+esc(g.dns):'Общий DNS'}</p>${g.ai_dns?`<details class="muted" data-ai-detail="${esc(g.id)}"><summary>Диагностика DNS-AI</summary><div></div></details>`:''}<div class="group-domains">${Object.entries(assignments).filter(([,id])=>id===g.id).slice(0,8).map(([domain])=>`<span class="chip mono">${esc(domain)}</span>`).join('')||'<span class="muted">Правил пока нет</span>'}</div><div class="actions">${ob('Изменить','edit-group',`data-id="${esc(g.id)}"`)}${ob('Удалить','delete-group',`data-id="${esc(g.id)}"`,'danger')}</div></section>`).join('')||'<section class="panel empty">Создайте первую группу: например, «ИИ», «Работа» или «Игры».</section>'}</div><section class="panel"><h2>Группы из источников</h2><p class="muted">Состав по последней загруженной версии HOSTS. Чтобы изменения вступили в силу, примените HOSTS.</p><div id="imported-groups" class="group-grid"></div></section><section class="panel"><h2>Применение групп</h2><p class="muted">Сохраните настройки, затем просмотрите и примените изменения. В режиме HOSTS отключённые группы исключают свои домены из локальных подмен. В режиме DNS групп запросы из отключённых групп идут по общему списку.</p>${btn('Посмотреть и применить изменения','preview','primary')}</section>`;await Promise.all([renderImportedGroups(),refreshAiGroups()])}
 const aiPhases={
  paused:'Приостановлен', unsupported:'Добавьте домены ChatGPT, Claude или Gemini',
  pending:'Ожидание проверки', checking:'Проверяем серверы', ready:'Сервер подобран',
@@ -217,10 +231,26 @@ async function refreshAiGroups(){
    const state=statuses[node.dataset.aiGroup]||{};
    const detail=[aiPhases[state.phase]||aiPhases.pending];
    if(state.url)detail.push(state.name||state.url);
+   if(state.active_transport)detail.push(dnsTransportNames[state.active_transport]||state.active_transport);
    if(state.checked)detail.push(date(state.checked));
    const text='Умный DNS-AI · '+detail.join(' · ');
    if(node.textContent!==text)node.textContent=text;
-   node.title=state.url||'';
+   node.title=state.active_url||state.url||'';
+   const diagnostic=node.closest('section')?.querySelector('[data-ai-detail] div');
+   if(diagnostic){
+    const reason={another_transport:'Другой транспорт того же поставщика',another_provider:'Замена поставщика',first_choice:'Первый подтверждённый адрес'};
+    const proof={confirmed:'подтверждён',blocked:'ограничен',unknown:'неопределён',failed:'не подтверждён'};
+    const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini'};
+    const lines=[
+     ['Подобранный адрес',state.url],
+     ['Активный маршрут',state.active_url],
+     ['Последнее переключение',state.switched&&[date(state.switched),reason[state.switch_reason]].filter(Boolean).join(' · ')],
+     ['Геообход',Object.entries(state.probe?.services||{}).map(([k,v])=>serviceNames[k]+' '+(proof[v]||v)).join(' · ')],
+     ['Проверка',state.probe?`${state.probe.encrypted_dns_ok?'Защищённый DNS подтвердился':'Без ответа DNS'} · ${state.probe.service_tls_ok?'TLS сервиса подтверждён':'Без подтверждения TLS'} · ${ms(state.probe.latency_ms)} · тайм-аутов ${state.probe.timeouts}`:''],
+     ['Недавние рабочие альтернативы',(state.alternatives||[]).map(alt=>alt.url).join(', ')]];
+    const markup=lines.filter(([,v])=>v).map(([label,v])=>`<div class="status-row"><span>${label}</span><span>${esc(v)}</span></div>`).join('')||'<p>Подтверждённых результатов пока нет.</p>';
+    if(diagnostic.innerHTML!==markup)diagnostic.innerHTML=markup;
+   }
   }
  }catch{
   for(const node of nodes)if(node.isConnected)node.textContent='Умный DNS-AI · статус недоступен';
@@ -242,7 +272,97 @@ function groupForm(id='', presetId=''){
  const domains=preset?preset.domains.filter(domain=>!Object.hasOwn(assignments,domain)):
   Object.keys(assignments).filter(domain=>assignments[domain]===id);
  const skipped=preset?preset.domains.length-domains.length:0;
- modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="chatgpt.com&#10;*.chatgpt.com">${esc(domains.join('\n'))}</textarea></label>${skipped?`<p class="muted">Пропущено правил, закреплённых за другими группами: ${skipped}.</p>`:""}${toggle('ai_dns','Умный DNS-AI',g.ai_dns)}${field('dns','Отдельный DNS группы',g.dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"'+(g.ai_dns?' disabled':''))}${toggle('enabled','Группа включена',g.enabled)}<p class="muted">DNS-AI автоматически подбирает один сервер для доменов ChatGPT, Claude или Gemini. Для ручного режима доступны quic://, tls:// и https://. Пустое поле использует общий DNS.</p><button class="primary">Сохранить группу</button></form>`)
+ modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="chatgpt.com&#10;*.chatgpt.com">${esc(domains.join('\n'))}</textarea></label>${skipped?`<p class="muted">Пропущено правил, закреплённых за другими группами: ${skipped}.</p>`:""}${toggle('ai_dns','Умный DNS-AI',g.ai_dns)}${field('dns','Отдельный DNS группы',g.dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"'+(g.ai_dns?' disabled':''))}${select('ai_transport','Транспорт DNS-AI',[['auto','Автоматически'],...Object.entries(dnsTransportNames)],g.ai_transport||'auto').replace('<select ',g.ai_dns?'<select ':'<select disabled ')}${toggle('enabled','Группа включена',g.enabled)}<p class="muted">DNS-AI автоматически подбирает один сервер для доменов ChatGPT, Claude или Gemini. Для ручного режима доступны h3://, quic://, tls:// и https://. Пустое поле использует общий DNS.</p><button class="primary">Сохранить группу</button></form>`)
+}
+const dnsCatalogStates={confirmed:'Геообход проверен',experimental:'Экспериментальный',unavailable:'Временно недоступен',retired:'Устаревший'};
+let dnsCatalog,dnsSubscriptionStatuses={},dnsCatalogSubscription;
+function dnsCatalogPanel(){return `<section class="panel" id="dns-catalog">
+ <div class="panel-head"><h2>Каталог Smart DNS</h2><div class="actions">${ob('Обновить каталог','dns-catalog-refresh')}${ob('Добавить DNS-подписку','dns-subscription-edit','','primary')}</div></div>
+ <p class="muted" id="dns-catalog-meta">Загружаем каталог…</p>
+ <div class="field-grid" id="dns-catalog-filters"></div><div id="dns-catalog-results"></div>
+ <h3>Внешние DNS-подписки</h3>
+ <p class="muted">Укажите HTTPS-ссылку на TXT или JSON. Чтобы задействовать адрес, выберите его и сохраните профиль DNS.</p>
+ <div id="dns-subscriptions"></div></section>`}
+async function refreshCatalogPanel(){
+ const panel=$('#dns-catalog');if(!panel)return;
+ const [catalog,subscriptions]=await Promise.all([api('dns-catalog'),api('dns-subscriptions')]);
+ if(!panel.isConnected)return;
+ dnsCatalog=catalog;dnsSubscriptionStatuses=subscriptions;
+ renderCatalogFilters();renderDnsSubscriptions();
+ await renderCatalogAddresses();
+}
+const catalogHealth={reachable:'Доступен из GitHub Actions',unreachable:'Отказ из GitHub Actions',untested:'Без проверки GitHub Actions'};
+function renderCatalogFilters(){
+ const el=$('#dns-catalog-filters'),meta=$('#dns-catalog-meta');
+ if(!el||!meta)return;
+ const sources=cfg.dns_subscriptions||[],providers=dnsCatalog?.catalog?.providers||[];
+ const old=Object.fromEntries([...el.querySelectorAll('select')].map(field=>[field.name,field.value]));
+ const origin=sources.some(s=>s.id===old.origin)?old.origin:'@catalog';
+ meta.textContent=[dnsCatalog?.builtin?'Встроенный каталог':'Каталог GitHub',dnsCatalog?.updated&&'Проверен '+date(dnsCatalog.updated),dnsCatalog?.error].filter(Boolean).join(' · ');
+ el.innerHTML=select('origin','Источник',[['@catalog','Каталог Smart DNS'],...sources.map(s=>[s.id,s.name])],origin)+
+  select('provider','Поставщик',[['','Все'],...providers.map(p=>[p.id,p.name])],old.provider||'')+
+  select('protocol','Протокол',[['','Все'],...Object.entries(dnsTransportNames)],old.protocol||'')+
+  select('health','Доступность',[['','Любая'],...Object.entries(catalogHealth)],old.health||'')+
+  select('service','Геообход',[['','Любой'],['chatgpt','ChatGPT'],['claude','Claude'],['gemini','Gemini']],old.service||'');
+}
+function catalogProtocol(url){
+ return {'h3':'doh3','https':'doh','quic':'doq','tls':'dot'}[url.split(':')[0]];
+}
+async function renderCatalogAddresses(){
+ const container=$('#dns-catalog-results'),el=$('#dns-catalog-filters');
+ if(!container||!el||!el.querySelector('select'))return;
+ const [origin,provider,protocol,health,service]=[...el.querySelectorAll('select')].map(f=>f.value);
+ el.querySelector('[name=provider]').disabled=origin!=='@catalog';
+ let rows=[];
+ if(origin==='@catalog'){
+  for(const p of dnsCatalog?.catalog?.providers||[]){
+   if(provider&&p.id!==provider)continue;
+   for(const e of p.endpoints||[{url:p.url,protocol:catalogProtocol(p.url)}])rows.push({...e,name:p.name,enabled:p.enabled!==false});
+  }
+ }else{
+  if(dnsCatalogSubscription?.id!==origin){
+   const data=await api('dns-subscriptions?id='+encodeURIComponent(origin));
+   if(!container.isConnected||el.querySelector('[name=origin]').value!==origin)return;
+   dnsCatalogSubscription={id:origin,data};return renderCatalogAddresses();
+  }
+  const name=(cfg.dns_subscriptions||[]).find(s=>s.id===origin)?.name||origin;
+  rows=(dnsCatalogSubscription.data.endpoints||[]).map(url=>({url,protocol:catalogProtocol(url),name,enabled:true}));
+ }
+ rows=rows.filter(r=>(!protocol||r.protocol===protocol)&&(!health||(r.reachability||'untested')===health)&&(!service||r.services?.includes(service)));
+ container.innerHTML=rows.length?table(['Поставщик / адрес','Протокол','Проверка',''],rows.map(r=>`<tr>
+  <td>${esc(r.name)}<div class="mono server-name">${esc(r.url)}</div></td><td>${esc(dnsTransportNames[r.protocol]||r.protocol)}</td>
+  <td>${esc(r.enabled?dnsCatalogStates[r.status]||'Без проверки геообхода':'Отключён')}<div class="muted">${esc(catalogHealth[r.reachability]||catalogHealth.untested)}</div></td>
+  <td>${r.enabled&&r.status!=='retired'?ob('Выбрать','dns-catalog-use',`data-url="${esc(r.url)}"`,'small'):''}</td></tr>`).join('')):'<p class="muted">Нет адресов для выбранных фильтров.</p>';
+}
+function renderDnsSubscriptions(){
+ const container=$('#dns-subscriptions');if(!container)return;
+ const rows=(cfg.dns_subscriptions||[]).map(s=>{
+  const st=dnsSubscriptionStatuses[s.id]||{};
+  return `<tr><td><strong>${esc(s.name)}</strong><div class="muted mono server-name">${esc(s.url)}</div><div class="muted">${s.enabled?'Автопроверка каждые '+num(s.interval_minutes)+' мин':'Автопроверка выключена'}</div></td>
+   <td>${num(st.received||0)} / ${num(st.valid||0)} / ${num(st.duplicates||0)}</td>
+   <td>${st.updated?date(st.updated):'Ещё не загружено'}${st.error?`<div class="error-text">${esc(st.error)}</div>`:''}</td>
+   <td><div class="actions">${ob('Изменить','dns-subscription-edit',`data-id="${esc(s.id)}"`,'small')}${ob('Проверить','dns-subscription-refresh',`data-id="${esc(s.id)}"`,'small')}${ob('Удалить','dns-subscription-delete',`data-id="${esc(s.id)}"`,'small danger')}</div></td></tr>`;
+ });
+ container.innerHTML=rows.length?table(['Подписка','Получено / корректных / дублей','Последний успех','Действия'],rows.join('')):'<p class="muted">Подписок пока нет.</p>';
+}
+function dnsSubscriptionForm(id){
+ const s=(cfg.dns_subscriptions||[]).find(s=>s.id===id)||{name:'',url:'',interval_minutes:360,enabled:true};
+ modal(id?'Изменить DNS-подписку':'Новая DNS-подписка',`<form id="dns-subscription-form" data-id="${esc(id)}">${field('name','Название',s.name,'text','required maxlength="120"')}${field('url','HTTPS URL',s.url,'url','required maxlength="2047" placeholder="https://example.com/dns.txt"')}${field('interval_minutes','Интервал, минут',s.interval_minutes,'number','required min="10" max="1440"')}${toggle('enabled','Проверять автоматически',s.enabled)}<button class="primary">Сохранить</button></form>`);
+}
+async function saveDnsSubscriptions(next){
+ const previous=cfg.dns_subscriptions;
+ cfg.dns_subscriptions=next;
+ try{await busy(()=>api('config',{method:'PUT',body:JSON.stringify(cfg)}))}
+ catch(error){cfg.dns_subscriptions=previous;throw error}
+ dnsCatalogSubscription=null;await refreshCatalogPanel();
+}
+function stageCatalogAddress(url){
+ const form=$('#dns-profile-form');if(!form)return;
+ const reserve=form.elements.fallbacks;
+ const values=reserve.value.trim().split(/\s+/).filter(Boolean);
+ if(!values.includes(url))reserve.value=[...values,url].join('\n');
+ reserve.focus();
+ notice('Адрес добавлен в поле резервных серверов. Проверьте и сохраните профиль.');
 }
 function groupAssignmentForm(domain){modal('Группа правила',`<form id="group-assignment" data-domain="${esc(domain)}">${select('group',domain,[['','Без группы'],...(cfg.groups||[]).map(g=>[g.id,g.name])],cfg.rule_groups?.[domain]||'')}<button class="primary">Сохранить</button></form>`)}
 async function openExplanation(domain=''){
@@ -250,6 +370,23 @@ async function openExplanation(domain=''){
 }
 function explainResult(r){const local=r.path==='hosts',cached=r.path==='cache';return `<div class="explanation"><div class="panel-head"><h2 class="mono">${esc(r.domain)}</h2>${pathBadge(r.path)}</div><div class="status-list">${[['Тип / результат',r.type+' · '+r.rcode],['Ответ',(r.answers||[]).join(', ')||'Записей этого типа нет'],['Время обработки',ms(r.milliseconds)],['Сработавшее локальное правило',r.rule||'Нет'],['Источник',r.source?ownerName(r.source):'—'],['Группа',r.group?groupName(r.group):'—'],['Исключение',r.exclusion||'Нет'],['DNS-сервер',r.upstream||(local?'Внешний сервер не запрашивался':r.path==='ntp'?'Обычный DNS на bootstrap IP':'—')],['Ответ в кэше первоначально от',cached?(pathNames[r.origin]||r.origin):'—']].map(([k,v])=>`<div class="status-row"><span>${k}</span><span>${esc(v)}</span></div>`).join('')}</div>${r.error?`<div class="note warning">${esc(r.error)}</div>`:''}${r.profile==='gateway'&&!local?`<div class="note">Активен Cloudflare Gateway. ${r.gateway_local===false?'Локальные подмены отключены. ':''}NXDOMAIN может быть результатом политики Gateway; это не отказ сервера.</div>`:''}${r.exclusion?'<p class="note">Исключение имеет приоритет над локальным HOSTS. Запрос обслуживается активным DNS-профилем.</p>':''}${r.attempts?.length?`<h3>Попытки обращения к DNS</h3>${table(['Сервер','Результат','Время'],r.attempts.map(a=>`<tr><td class="mono">${esc(a.server)}${a.error?`<div class="error-text">${esc(a.error)}</div>`:''}</td><td>${a.state==='success'?'Получен ответ':a.state==='cancelled'?'Отменена после выбора ответа':'Ошибка обмена'}${a.error?`<div class="error-text">${esc(a.error)}</div>`:''}</td><td>${a.state==='cancelled'?'—':ms(a.milliseconds)}</td></tr>`).join(''))}`:''}<div class="actions">${ob('Открыть правило','rule',`data-domain="${esc(r.rule||r.domain)}"`)}${r.rule?ob('Назначить группу','assign-group',`data-domain="${esc(r.rule)}"`):''}</div></div>`}
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-observe]');if(!b)return;if(b.classList.contains('disabled'))return;const a=b.dataset.observe;try{
+ if(a==='dns-catalog-open'){document.getElementById('dns-catalog')?.scrollIntoView();return}
+ if(a==='dns-catalog-refresh'){
+  dnsCatalog=await act('dns-catalog-refresh');renderCatalogFilters();await renderCatalogAddresses();
+  notice(dnsCatalog.error||'Каталог проверен',!!dnsCatalog.error);return;
+ }
+ if(a==='dns-catalog-use')return stageCatalogAddress(b.dataset.url);
+ if(a==='dns-subscription-edit')return dnsSubscriptionForm(b.dataset.id||'');
+ if(a==='dns-subscription-refresh'){
+  const st=await act('dns-subscription-refresh',{id:b.dataset.id});
+  dnsSubscriptionStatuses[b.dataset.id]=st;dnsCatalogSubscription=null;renderDnsSubscriptions();
+  notice(st.error||'Подписка проверена',!!st.error);
+  return await renderCatalogAddresses();
+ }
+ if(a==='dns-subscription-delete'){
+  if(confirm('Удалить DNS-подписку?'))await saveDnsSubscriptions((cfg.dns_subscriptions||[]).filter(s=>s.id!==b.dataset.id));
+  return;
+ }
  if(a==='tester'||a==='explain')return await openExplanation(b.dataset.domain||'');
  if(a==='rule')return await recordForm(b.dataset.domain);
  if(a==='assign-group')return groupAssignmentForm(b.dataset.domain);
@@ -268,8 +405,15 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-obse
  if(a==='restart-dns'){if(confirm('Перезапустить DNS? Журнал и статистика в памяти будут сброшены.')){await act('engine',{command:'restart'});return await load()}}
  if(a==='log-prev'||a==='log-next'){logOffset=Math.max(0,logOffset+(a==='log-next'?50:-50));return await journalPage()}
  }catch(err){observeError(err.message)}});
-document.addEventListener('change',async e=>{if(e.target.matches('#group-form [name=ai_dns]')){e.target.form.elements.dns.disabled=e.target.checked;return}if(e.target.id==='chart-window'){chartMinutes=Number(e.target.value);return dashboard()}if(e.target.matches('[data-group-toggle]')){const g=cfg.groups.find(g=>g.id===e.target.dataset.groupToggle);g.enabled=e.target.checked;try{await save();notice('Группа сохранена. Просмотрите и примените изменения HOSTS.');if(page==='groups')groupsPage()}catch(err){g.enabled=!g.enabled;e.target.checked=g.enabled;observeError(err.message)}}});
-document.addEventListener('submit',async e=>{const f=e.target;if(!['explain-form','journal-filters','group-form','group-assignment','hosts-mode-form'].includes(f.getAttribute('id')))return;e.preventDefault();e.stopImmediatePropagation();const v=Object.fromEntries(new FormData(f));try{
+document.addEventListener('change',async e=>{if(e.target.closest('#dns-catalog-filters')){try{await renderCatalogAddresses()}catch(err){observeError(err.message)}return}if(e.target.matches('#group-form [name=ai_dns]')){e.target.form.elements.dns.disabled=e.target.checked;e.target.form.elements.ai_transport.disabled=!e.target.checked;return}if(e.target.id==='chart-window'){chartMinutes=Number(e.target.value);return dashboard()}if(e.target.matches('[data-group-toggle]')){const g=cfg.groups.find(g=>g.id===e.target.dataset.groupToggle);g.enabled=e.target.checked;try{await save();notice('Группа сохранена. Просмотрите и примените изменения HOSTS.');if(page==='groups')groupsPage()}catch(err){g.enabled=!g.enabled;e.target.checked=g.enabled;observeError(err.message)}}});
+document.addEventListener('submit',async e=>{const f=e.target;if(!['explain-form','journal-filters','group-form','group-assignment','hosts-mode-form','dns-subscription-form'].includes(f.getAttribute('id')))return;e.preventDefault();e.stopImmediatePropagation();const v=Object.fromEntries(new FormData(f));try{
+ if(f.id==='dns-subscription-form'){
+  const old=f.dataset.id;
+  const source={id:old||'dns-'+Date.now().toString(36),name:v.name.trim(),url:v.url.trim(),interval_minutes:Number(v.interval_minutes),enabled:!!v.enabled};
+  const sources=cfg.dns_subscriptions||[];
+  await saveDnsSubscriptions(old?sources.map(s=>s.id===old?source:s):[...sources,source]);
+  $('#modal').close();notice('DNS-подписка сохранена.');return;
+ }
  if(f.getAttribute('id')==='explain-form'){const button=f.querySelector('button');button.disabled=true;$('#explain-result').innerHTML='<p class="muted">Выполняется DNS-запрос…</p>';try{const r=await api('explain',{method:'POST',body:JSON.stringify(v)});$('#explain-result').innerHTML=explainResult(r)}finally{button.disabled=false}return}
  if(f.getAttribute('id')==='journal-filters'){logSearch=v.q;logPath=v.path;logOffset=0;return await journalPage()}
  if(f.id==='hosts-mode-form'){
@@ -286,7 +430,7 @@ document.addEventListener('submit',async e=>{const f=e.target;if(!['explain-form
   const domains=v.domains.toLowerCase().split(/\s+/).filter(Boolean).map(domain=>domain.replace(/\.$/,'')).filter(Boolean);
   const available=domains.filter(domain=>!f.hasAttribute('data-preset')||!Object.hasOwn(assignments,domain));
   if(f.hasAttribute('data-preset')&&!available.length)throw Error('Добавьте домен, который ещё не назначен другой группе');
-  const group={id,name:v.name,enabled:!!v.enabled,ai_dns:!!v.ai_dns,dns:f.elements.dns.value.trim()};
+  const group={id,name:v.name,enabled:!!v.enabled,ai_dns:!!v.ai_dns,ai_transport:f.elements.ai_transport.value,dns:f.elements.dns.value.trim()};
   cfg.groups=old?groups.map(existing=>existing.id===old?group:existing):[...groups,group];
   cfg.rule_groups=assignments;
   for(const [domain,groupId] of Object.entries(assignments))if(groupId===id)delete assignments[domain];
@@ -303,7 +447,7 @@ setInterval(async()=>{if(typeof page==='undefined'||runtimeBusy||working||$('#mo
 function updateHeader(){
  document.body.dataset.page=page;if(page!=='home'){delete document.body.dataset.dashboard;chartObserver.disconnect()}
  const home=page==='home';$('#title').textContent=home?(status.dns_ok?'DNS работает под вашим контролем':status.dns_running===false?'DNS-служба остановлена':'DNS требует внимания'):titles[page];
- if(home)$('#subtitle').textContent=`${status.platform} / ${status.architecture} · ${status.dns_profile==='gateway'?'Cloudflare Gateway':'Обычный DNS · DoQ / DoH / DoT'}`;
+ if(home)$('#subtitle').textContent=`${status.platform} / ${status.architecture} · ${status.dns_profile==='gateway'?'Cloudflare Gateway':'Обычный DNS · DoH3 / DoH / DoQ / DoT'}`;
  $('#header-actions').innerHTML=home?btn('＋ Правило','add-record'):'';
 }
 

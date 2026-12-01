@@ -1,5 +1,7 @@
 # Keenetic / Netcraze
 
+Поддержка DoH3 использует UDP на порту, указанном в адресе. Для `h3://` порт по умолчанию 443. В обычном DNS-профиле можно указать отдельные резервные серверы. [Транспорты и проверка DNS-AI](SMART_DNS.md).
+
 Нужны Entware, root SSH, ndmc либо ndmq, рабочий DNS и интернет. Поддерживаются ARM64, MIPS LE/BE. Чистая установка из распакованного пакета: `sh install.sh --lan-ip 192.168.1.1` с реальным LAN IPv4. Панель: http://LAN_IP:8092/.
 
 Один файл /opt/sbin/smartdns-manager запускается двумя службами: /opt/etc/init.d/S56smartdns-dns и /opt/etc/init.d/S57smartdns-manager. DNS-конфиг: /opt/etc/smartdns.conf; данные, правила и лицензии: /opt/etc/smartdns-manager/; журнал владения установкой: /opt/var/lib/smartdns-manager-install/owner.json.

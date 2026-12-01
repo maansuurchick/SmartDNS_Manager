@@ -37,6 +37,15 @@ static bool valid_name(char *s) {
     }
     return label > 0 && label <= 63;
 }
+unsigned dns_ai_profile(const char *text) {
+    if (*text < '0' || *text > '9') return DNS_AI_PROFILE_COUNT;
+    unsigned profile = (unsigned)(*text++ - '0');
+    if (*text >= '0' && *text <= '9' && profile)
+        profile = profile * 10U + (unsigned)(*text++ - '0');
+    if (*text || profile >= DNS_AI_PROFILE_COUNT || (profile && !(profile & DNS_AI_SERVICE_MASK)))
+        return DNS_AI_PROFILE_COUNT;
+    return profile;
+}
 void hosts_free(struct host_table *table) {
     free(table->rows); free(table->meta); free(table->text);
     for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) free(table->ai_routes[i]);
@@ -93,8 +102,9 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
             if (!name || !value || !valid_name(name) ||
                 (kind == 'u' && strlen(value) >= 2048)) goto invalid;
             if (kind == 'a') {
-                if (*value < '0' || *value >= '0' + DNS_AI_PROFILE_COUNT || value[1]) goto invalid;
-                if (*value != '0') t.ai_profiles |= 1U << (*value - '0');
+                unsigned profile = dns_ai_profile(value);
+                if (profile >= DNS_AI_PROFILE_COUNT) goto invalid;
+                if (profile) t.ai_profiles |= UINT64_C(1) << profile;
             }
             if (t.meta_count >= 600003) goto invalid;
             if (t.meta_count == meta_capacity) {
@@ -185,7 +195,7 @@ const char *hosts_route(const struct host_table *t, const char *name, const char
     const char *profile = hosts_metadata(t, match->value, 'a');
     if (profile) {
         *group = match->value;
-        const char *endpoint = t->ai_routes[*profile - '0'];
+        const char *endpoint = t->ai_routes[dns_ai_profile(profile)];
         return endpoint ? endpoint : "";
     }
     const char *endpoint = hosts_metadata(t, match->value, 'u');

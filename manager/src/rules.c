@@ -126,6 +126,28 @@ int m_validate(struct manager *m, J *c) {
     m_flag(seen, id, true);
   }
   json_object_put(seen);
+  J *subscriptions = m_get(c, "dns_subscriptions");
+  if (subscriptions && (!json_object_is_type(subscriptions, json_type_array) ||
+                         json_object_array_length(subscriptions) > 16))
+    return m_error(m, "Не более 16 DNS-подписок");
+  J *subscription_ids = json_object_new_object();
+  for (size_t i = 0; subscriptions && i < json_object_array_length(subscriptions); i++) {
+    J *s = json_object_array_get_idx(subscriptions, i);
+    const char *id = m_str(s, "id"), *name = m_str(s, "name"), *url = m_str(s, "url");
+    int64_t interval = m_int(s, "interval_minutes");
+    struct upstream server;
+    bool valid = m_id(id) && !m_get(subscription_ids, id) && *name && strlen(name) <= 120 &&
+                 json_object_is_type(m_get(s, "enabled"), json_type_boolean) &&
+                 json_object_is_type(m_get(s, "interval_minutes"), json_type_int) &&
+                 interval >= 10 && interval <= 1440 && !m_source_url(url, &server);
+    if (!valid) {
+      json_object_put(subscription_ids);
+      return m_error(m, "Неверные параметры DNS-подписки");
+    }
+    upstream_free(&server);
+    m_flag(subscription_ids, id, true);
+  }
+  json_object_put(subscription_ids);
   J *groups = m_get(c, "groups");
   if (json_object_array_length(groups) > 64)
     return m_error(m, "Не более 64 групп");
@@ -143,6 +165,12 @@ int m_validate(struct manager *m, J *c) {
     if (!m_id(id) || m_get(seen, id) || !*name || strlen(name) > 256) {
       json_object_put(seen);
       return m_error(m, "Неверная группа правил");
+    }
+    J *transport = m_get(g, "ai_transport");
+    if (transport && (!json_object_is_type(transport, json_type_string) ||
+                      m_ai_transport(m_str(g, "ai_transport")) < 0)) {
+      json_object_put(seen);
+      return m_error(m, "Неизвестный транспорт DNS-AI");
     }
     J *dns = m_get(g, "dns");
     if (dns) {
@@ -726,7 +754,7 @@ int m_preview(struct manager *m, struct preview *p) {
       const char *id = m_str(group, "id");
       if (m_bool(group, "ai_dns")) {
         unsigned profile = (unsigned)m_int(ai_profiles, id);
-        p->ai_profiles |= 1U << profile;
+        p->ai_profiles |= UINT64_C(1) << profile;
         m_printf(&p->hosts, "# smartdns-group-ai %s %u\n", id, profile);
       } else if (*url)
         m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", id, url);

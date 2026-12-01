@@ -50,9 +50,9 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def archived_binary(archive, destination):
-    if sha256(archive) != BASELINE_SHA256:
-        raise ValueError("baseline archive differs from the published 0.6.9 OpenWrt amd64 package")
+def archived_binary(archive, destination, expected_sha256):
+    if sha256(archive) != expected_sha256:
+        raise ValueError("baseline archive differs from the published OpenWrt amd64 package")
     with tarfile.open(archive, "r:gz") as tar:
         member = tar.getmember("bin/smartdns-manager")
         if not member.isfile():
@@ -220,6 +220,7 @@ def summarize(samples):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, default=BASELINE)
+    parser.add_argument("--baseline-version", choices=("0.6.9", "0.8.0"), default="0.6.9")
     parser.add_argument("--candidate", type=Path, default=CANDIDATE)
     parser.add_argument("--queries", type=int, default=3000)
     parser.add_argument("--runs", type=int, default=3)
@@ -238,8 +239,10 @@ def main():
     samples = {"baseline": [], "candidate": []}
     with tempfile.TemporaryDirectory(prefix="sdm-bench-") as tmp:
         directory = Path(tmp)
-        baseline = directory / "baseline-0.6.9"
-        archived_binary(args.baseline, baseline)
+        baseline_hash = BASELINE_SHA256 if args.baseline_version == '0.6.9' else (
+            'c3cbbaa5f84282e9a61acaa8183770be1ce9a704cf6325f6265ddd7a09189c9e')
+        baseline = directory / f"baseline-{args.baseline_version}"
+        archived_binary(args.baseline, baseline, baseline_hash)
         baseline_binary_sha256 = sha256(baseline)
         binaries = {"baseline": baseline, "candidate": candidate}
         for index in range(args.runs):
@@ -260,7 +263,7 @@ def main():
         "scenario": "UDP A against local HOSTS followed by panel runtime requests on loopback",
         "host": {"machine": platform.machine(), "kernel": platform.release()},
         "queries_per_run": args.queries, "warmup_queries": WARMUP, "panel_requests": PANEL_REQUESTS,
-        "baseline_archive_sha256": BASELINE_SHA256, "baseline_binary_sha256": baseline_binary_sha256,
+        "baseline_archive_sha256": baseline_hash, "baseline_binary_sha256": baseline_binary_sha256,
         "candidate_sha256": sha256(candidate),
         "baseline": baseline_result, "candidate": candidate_result, "budgets": budgets, "runs": samples,
     }

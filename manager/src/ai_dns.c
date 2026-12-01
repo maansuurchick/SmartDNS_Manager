@@ -1,14 +1,20 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
-#define AI_CATALOG_URL "https://raw.githubusercontent.com/shurshick/SmartDNS_Manager/main/manager/dns-ai-providers.json"
+#define AI_CATALOG_URL "https://raw.githubusercontent.com/shurshick/SmartDNS_Manager/main/manager/dns-ai/providers.json"
 #define AI_STATE "active.hosts.dns-ai.json"
 #define AI_CATALOG "dns-ai-catalog.json"
-#define AI_MAX_PROVIDERS 8
+#define AI_MAX_PROVIDERS 32
+#define AI_MAX_ENDPOINTS 8
+#define AI_MAX_CANDIDATES 128
+#define AI_CATALOG_LIMIT (48U << 10)
 #define AI_PROBE_MS 3500U
 #define AI_CANDIDATE_MS 12000U
 #define AI_SCAN_SECONDS 120U
@@ -18,13 +24,25 @@ extern const size_t smartdns_ai_catalog_size;
 static unsigned domain_profile(const char *domain) {
   static const struct { const char *suffix; unsigned service; } domains[] = {
     {"chatgpt.com", 1}, {"openai.com", 1}, {"oaistatic.com", 1}, {"oaiusercontent.com", 1},
-    {"oaistatsig.com", 1}, {"cdn.openaimerge.com", 1},
+    {"oaistatsig.com", 1}, {"cdn.openaimerge.com", 1}, {"chat.com", 1},
     {"claude.ai", 2}, {"claude.com", 2}, {"anthropic.com", 2}, {"claudeusercontent.com", 2},
+    {"claude.app", 2}, {"claudemcpcontent.com", 2},
     {"gemini.google.com", 4}, {"gemini.google", 4}, {"bard.google.com", 4},
     {"aistudio.google.com", 4}, {"generativelanguage.googleapis.com", 4},
     {"robinfrontend-pa.googleapis.com", 4}, {"proactivebackend-pa.googleapis.com", 4},
     {"alkalimakersuite-pa.clients6.google.com", 4}, {"gemini.gstatic.com", 4},
     {"cloudaicompanion.googleapis.com", 4}, {"cloudcode-pa.googleapis.com", 4},
+    {"antigravity.google", 4}, {"antigravity.google.com", 4}, {"antigravity-unleash.goog", 4},
+    {"aicode.googleapis.com", 4}, {"daily-cloudcode-pa.googleapis.com", 4},
+    {"antigravity-cli-auto-updater-974169037036.us-central1.run.app", 4},
+    {"antigravity-hub-auto-updater-974169037036.us-central1.run.app", 4},
+    {"businessaicode.googleapis.com", 4}, {"businessaicode.mtls.googleapis.com", 4},
+    {"businessaicode.us.rep.googleapis.com", 4}, {"businessaicode.eu.rep.googleapis.com", 4},
+    {"aiplatform.googleapis.com", 4}, {"aiplatform.mtls.googleapis.com", 4},
+    {"aiplatform.us.rep.googleapis.com", 4}, {"aiplatform.eu.rep.googleapis.com", 4},
+    {"discoveryengine.googleapis.com", 4}, {"discoveryengine.mtls.googleapis.com", 4},
+    {"us-discoveryengine.googleapis.com", 4}, {"us-discoveryengine.mtls.googleapis.com", 4},
+    {"eu-discoveryengine.googleapis.com", 4}, {"eu-discoveryengine.mtls.googleapis.com", 4},
   };
   size_t n = strlen(domain);
   for (size_t i = 0; i < sizeof(domains) / sizeof(*domains); i++) {
@@ -53,21 +71,44 @@ J *m_ai_group_profiles(J *config) {
     J *profile = m_get(result, json_object_get_string(group));
     if (profile) {
       unsigned old = (unsigned)json_object_get_int(profile);
-      if (old != DNS_AI_PROFILE_COUNT - 1)
+      if (old != DNS_AI_SERVICE_MASK)
         json_object_set_int(profile, (int)(old | domain_profile(domain)));
     }
+  }
+  for (size_t i = 0; i < json_object_array_length(groups); i++) {
+    J *group = json_object_array_get_idx(groups, i);
+    J *profile = m_get(result, m_str(group, "id"));
+    int code = m_ai_transport(m_str(group, "ai_transport"));
+    if (profile && code > 0 && json_object_get_int(profile))
+      json_object_set_int(profile, json_object_get_int(profile) + code * 8);
   }
   return result;
 }
 
+static const char *const ai_transports[] = {"auto", "doh3", "doh", "doq", "dot"};
+int m_ai_transport(const char *name) {
+  if (!*name) return 0;
+  for (unsigned i = 0; i < sizeof(ai_transports) / sizeof(*ai_transports); i++)
+    if (!strcmp(name, ai_transports[i])) return (int)i;
+  return -1;
+}
+
+static unsigned endpoint_transport(const char *url) {
+  if (!strncmp(url, "h3://", 5)) return 1;
+  if (!strncmp(url, "https://", 8)) return 2;
+  if (!strncmp(url, "quic://", 7)) return 3;
+  if (!strncmp(url, "tls://", 6)) return 4;
+  return 0;
+}
+
 bool m_ai_url(const char *url) {
-  if (!*url || strlen(url) > 250)
+  if (!endpoint_transport(url) || strlen(url) > 250 || strpbrk(url, "@#?\\"))
     return false;
   struct upstream server;
-  if (m_source_url(url, &server))
+  if (upstream_init(&server, url))
     return false;
   uint8_t address[16];
-  bool valid = !strcmp(server.path, "/dns-query") && strchr(server.host, '.') &&
+  bool valid = strchr(server.host, '.') && server.host[strlen(server.host) - 1] != '.' &&
                strspn(server.host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") ==
                    strlen(server.host) &&
                inet_pton(AF_INET, server.host, address) != 1 && m_domain(server.host);
@@ -75,82 +116,176 @@ bool m_ai_url(const char *url) {
   return valid;
 }
 
+bool m_ai_route(const char *url, unsigned profile) {
+  return profile < DNS_AI_PROFILE_COUNT && (profile & DNS_AI_SERVICE_MASK) && m_ai_url(url) &&
+         (profile < 8 || endpoint_transport(url) == profile / 8);
+}
+
+static bool endpoint_key(const char *url, char key[352]) {
+  struct upstream server;
+  if (!m_ai_url(url) || upstream_init(&server, url)) return false;
+  for (char *p = server.host; *p; p++)
+    if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 'a' - 'A');
+  int n = snprintf(key, 352, "%u:%s:%ld", (unsigned)server.protocol, server.host,
+                   strtol(server.port, NULL, 10));
+  bool fits = n >= 0 && (size_t)n + strlen(server.path) < 352;
+  if (fits) strcpy(key + n, server.path);
+  upstream_free(&server);
+  return fits;
+}
+
+static int catalog_lock(struct manager *m, const char *name) {
+  char file[128], path[4096];
+  snprintf(file, sizeof(file), "%.100s.lock", name);
+  m_path(m, path, file);
+  int fd = open(path, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 static J *read_small(struct manager *m, const char *name) {
   char path[4096];
   m_path(m, path, name);
   size_t size;
-  char *data = m_read(path, 16384, &size);
+  char *data = m_read(path, DNS_AI_STATE_LIMIT, &size);
   J *result = data && !memchr(data, 0, size) ? m_json_parse(data) : NULL;
   free(data);
   return result;
 }
 
-static bool catalog_valid(J *catalog) {
+static bool validate_catalog(J *catalog, bool unique) {
   J *providers = m_get(catalog, "providers");
+  int64_t schema = m_int(catalog, "schema");
   if (!json_object_is_type(m_get(catalog, "schema"), json_type_int) ||
-      m_int(catalog, "schema") != 1 || !json_object_is_type(providers, json_type_array))
+      (schema != 1 && schema != 2) || !json_object_is_type(providers, json_type_array))
     return false;
-  size_t count = json_object_array_length(providers);
+  size_t count = json_object_array_length(providers), total = 0;
   if (!count || count > AI_MAX_PROVIDERS)
     return false;
-  for (size_t i = 0; i < count; i++) {
+  J *seen = json_object_new_object();
+  bool valid = seen != NULL;
+  for (size_t i = 0; valid && i < count; i++) {
     J *provider = json_object_array_get_idx(providers, i);
     const char *id = m_str(provider, "id"), *name = m_str(provider, "name");
-    const char *url = m_str(provider, "url");
-    if (!m_id(id) || !*name || strlen(name) > 80 || !m_ai_url(url))
-      return false;
-    for (size_t j = 0; j < i; j++) {
-      J *previous = json_object_array_get_idx(providers, j);
-      if (!strcmp(id, m_str(previous, "id")) || !strcmp(url, m_str(previous, "url")))
-        return false;
+    valid = m_id(id) && *name && strlen(name) <= 80 && !m_get(seen, id);
+    if (!valid) break;
+    m_flag(seen, id, true);
+    J *endpoints = m_get(provider, "endpoints"), *enabled = m_get(provider, "enabled");
+    if (schema == 2 && (!json_object_is_type(endpoints, json_type_array) ||
+        (enabled && !json_object_is_type(enabled, json_type_boolean)))) {
+      valid = false;
+      break;
+    }
+    size_t n = schema == 2 ? json_object_array_length(endpoints) : 1;
+    if (!n || n > AI_MAX_ENDPOINTS) valid = false;
+    for (size_t j = 0; valid && j < n; j++) {
+      J *entry = schema == 2 ? json_object_array_get_idx(endpoints, j) : provider;
+      const char *url = m_str(entry, "url"), *status = m_str(entry, "status");
+      if ((size_t)json_object_get_string_len(m_get(entry, "url")) != strlen(url)) {
+        valid = false;
+        break;
+      }
+      unsigned protocol = endpoint_transport(url);
+      if (schema == 2)
+        valid = protocol && !strcmp(ai_transports[protocol], m_str(entry, "protocol")) &&
+                (!*status || !strcmp(status, "confirmed") || !strcmp(status, "experimental") ||
+                 !strcmp(status, "unavailable") || !strcmp(status, "retired"));
+      else {
+        struct upstream server;
+        valid = !m_source_url(url, &server);
+        if (valid) {
+          valid = !strcmp(server.path, "/dns-query");
+          upstream_free(&server);
+        }
+      }
+      char key[352];
+      valid = valid && ++total <= AI_MAX_CANDIDATES && endpoint_key(url, key) &&
+              (!unique || !m_get(seen, key));
+      if (valid && unique) m_flag(seen, key, true);
     }
   }
-  return true;
+  if (seen) json_object_put(seen);
+  return valid;
 }
 
-static J *catalog_load(struct manager *m) {
+static bool catalog_valid(J *catalog) { return validate_catalog(catalog, true); }
+
+static J *builtin_catalog(void) {
+  if (smartdns_ai_catalog_size > AI_CATALOG_LIMIT)
+    return NULL;
+  char *data = malloc(smartdns_ai_catalog_size + 1);
+  if (!data) return NULL;
+  memcpy(data, smartdns_ai_catalog, smartdns_ai_catalog_size);
+  data[smartdns_ai_catalog_size] = 0;
+  J *catalog = m_json_parse(data);
+  free(data);
+  if (catalog_valid(catalog)) return catalog;
+  if (catalog) json_object_put(catalog);
+  return NULL;
+}
+
+static J *catalog_load(struct manager *m, bool refresh, bool force) {
+  int lock = refresh ? catalog_lock(m, AI_CATALOG) : -1;
   J *cache = read_small(m, AI_CATALOG);
   J *catalog = m_get(cache, "catalog");
-  if (!catalog_valid(catalog))
-    catalog = NULL;
+  if (!catalog_valid(catalog)) catalog = NULL;
   int64_t now = time(NULL), checked = m_int(cache, "checked");
-  if (checked <= 0 || checked > now || now - checked >= 6 * 3600) {
+  if (lock >= 0 && (force || checked <= 0 || checked > now || now - checked >= 6 * 3600)) {
     struct buffer body = {0};
     int status = 0;
-    J *remote = NULL;
-    if (!m_https_probe(m, AI_CATALOG_URL, NULL, dns_now_ms() + 4000, &body, &status, NULL) &&
-        status == 200 && body.data && body.size <= 12000 && !memchr(body.data, 0, body.size))
+    J *meta = NULL, *remote = NULL;
+    J *previous = catalog ? m_get(cache, "http") : NULL;
+    int failed = m_fetch_dns_list(m, AI_CATALOG_URL, previous, false, &body, &meta, &status);
+    if (!failed && status == 200 && body.data && body.size <= AI_CATALOG_LIMIT &&
+        !memchr(body.data, 0, body.size))
       remote = m_json_parse(body.data);
     free(body.data);
-    if (!cache || !json_object_is_type(cache, json_type_object)) {
+    if (!json_object_is_type(cache, json_type_object)) {
       if (cache) json_object_put(cache);
       cache = json_object_new_object();
     }
+    const char *message = "";
     if (catalog_valid(remote)) {
       m_add(cache, "catalog", remote);
       catalog = remote;
-    } else if (remote)
-      json_object_put(remote);
+      remote = NULL;
+      if (meta) {
+        m_add(cache, "http", meta);
+        meta = NULL;
+      }
+    } else if (failed)
+      message = "Ошибка загрузки каталога";
+    else if (status != 304 || !catalog)
+      message = "GitHub вернул некорректный каталог";
+    if (remote) json_object_put(remote);
+    if (meta) json_object_put(meta);
+    if (!*message) json_timestamp(cache, "updated", now);
+    m_text(cache, "error", message);
     m_num(cache, "checked", now);
     char path[4096];
     m_path(m, path, AI_CATALOG);
     m_json_save(path, cache);
   }
+  if (lock >= 0) close(lock);
   if (catalog) json_object_get(catalog);
   if (cache) json_object_put(cache);
-  if (catalog)
-    return catalog;
-  char builtin[4096];
-  if (smartdns_ai_catalog_size >= sizeof(builtin))
-    return NULL;
-  memcpy(builtin, smartdns_ai_catalog, smartdns_ai_catalog_size);
-  builtin[smartdns_ai_catalog_size] = 0;
-  catalog = m_json_parse(builtin);
-  if (catalog_valid(catalog))
-    return catalog;
-  if (catalog) json_object_put(catalog);
-  return NULL;
+  return catalog ? catalog : builtin_catalog();
 }
+
+J *m_ai_catalog_status(struct manager *m, bool refresh) {
+  J *catalog = catalog_load(m, refresh, refresh);
+  J *cache = read_small(m, AI_CATALOG), *result = json_object_new_object();
+  m_add(result, "catalog", catalog);
+  m_flag(result, "builtin", !catalog_valid(m_get(cache, "catalog")));
+  m_text(result, "updated", m_str(cache, "updated"));
+  m_text(result, "error", m_str(cache, "error"));
+  if (cache) json_object_put(cache);
+  return result;
+}
+
 
 enum evidence { AI_FAILED, AI_UNKNOWN, AI_CONFIRMED, AI_BLOCKED };
 enum check_kind { AI_TRACE, AI_WEB, AI_GOOGLE_API };
@@ -187,10 +322,18 @@ static enum evidence http_evidence(enum check_kind kind, int status,
   return AI_UNKNOWN;
 }
 
+struct ai_candidate { const char *id, *name, *url; };
+struct ai_probe {
+  uint64_t latency, first_exchange_ms, connect_ms;
+  unsigned reused;
+  unsigned dns_ok, errors, timeouts, tls_ok;
+  enum evidence services[3];
+};
+
 static enum evidence probe_service(struct manager *m, const char *domain, const char *path,
                       enum check_kind kind, struct upstream *server,
                       const struct bootstrap_servers *boot, uint8_t *wire,
-                      uint64_t end, uint64_t *latency) {
+                      uint64_t end, struct ai_probe *probe) {
   char url[384];
   snprintf(url, sizeof(url), "https://%s%s", domain, path);
   enum evidence outcomes[2] = {AI_FAILED, AI_FAILED};
@@ -204,10 +347,18 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
       break;
     uint64_t deadline = family ? end : current + (end - current) / 2;
     struct dns_question q;
-    if (upstream_exchange(server, boot, NULL, question, size, wire, &length, deadline) ||
-        dns_question(wire, length, &q) || (dns_u16(wire + 2) & 15))
+    int exchange = upstream_exchange(server, boot, NULL, question, size, wire, &length, deadline);
+    if (!probe->dns_ok && !probe->errors) probe->first_exchange_ms = dns_now_ms() - current;
+    if (exchange || dns_question(wire, length, &q)) {
+      probe->errors++;
+      if (server->health.timed_out || dns_now_ms() >= deadline) probe->timeouts++;
       continue;
-    *latency += server->health.latency_ms;
+    }
+    probe->dns_ok++;
+    probe->reused += server->health.reused;
+    probe->connect_ms += server->health.connect_ms;
+    probe->latency += server->health.latency_ms;
+    if (dns_u16(wire + 2) & 15) continue;
     size_t pos = q.end;
     unsigned attempts = 0;
     for (unsigned i = 0; i < dns_u16(wire + 6) && attempts < 2; i++) {
@@ -227,8 +378,10 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
         int status = 0;
         bool challenge = false;
         enum evidence result = AI_FAILED;
-        if (!m_https_probe(m, url, ip, deadline, kind == AI_WEB ? NULL : &body, &status, &challenge))
+        if (!m_https_probe(m, url, ip, deadline, kind == AI_WEB ? NULL : &body, &status, &challenge)) {
+          probe->tls_ok++;
           result = http_evidence(kind, status, body.data ? body.data : "", challenge);
+        }
         free(body.data);
         if (result > outcomes[family]) outcomes[family] = result;
         if (result == AI_CONFIRMED) {
@@ -244,82 +397,414 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
 
 static bool candidate_score(struct manager *m, const char *url, unsigned profile,
                             const struct bootstrap_servers *boot, uint8_t *wire,
-                            uint64_t *latency) {
+                            struct ai_probe *probe) {
   static const char *domains[] = {"chatgpt.com", "claude.ai", "gemini.google.com"};
   struct upstream server;
-  if (!m_ai_url(url) || upstream_init(&server, url))
+  memset(probe, 0, sizeof(*probe));
+  if (!m_ai_route(url, profile) || upstream_init(&server, url))
     return false;
   server.public_only = true;
   server.short_idle = true;
   bool valid = true;
-  *latency = 0;
   uint64_t end = dns_now_ms() + AI_CANDIDATE_MS;
-  for (unsigned i = 0; valid && i < 3; i++) {
+  for (unsigned i = 0; i < 3 && dns_now_ms() < end; i++) {
     if (!(profile & (1U << i))) continue;
     uint64_t deadline = dns_now_ms() + AI_PROBE_MS;
     if (deadline > end) deadline = end;
     enum evidence proof = i == 2 ?
         probe_service(m, "generativelanguage.googleapis.com", "/v1beta/models?key=smartdns-probe",
-                      AI_GOOGLE_API, &server, boot, wire, deadline, latency) :
+                      AI_GOOGLE_API, &server, boot, wire, deadline, probe) :
         probe_service(m, domains[i], "/cdn-cgi/trace", AI_TRACE, &server, boot, wire,
-                      deadline, latency);
-    if (proof != AI_CONFIRMED) {
-      valid = false;
-      break;
+                      deadline, probe);
+    if (proof == AI_CONFIRMED) {
+      deadline = dns_now_ms() + AI_PROBE_MS;
+      if (deadline > end) deadline = end;
+      enum evidence web = probe_service(m, domains[i], "/", AI_WEB, &server, boot, wire,
+                                        deadline, probe);
+      if (web != AI_CONFIRMED && !(i != 2 && web == AI_UNKNOWN)) proof = web;
     }
-    deadline = dns_now_ms() + AI_PROBE_MS;
-    if (deadline > end) deadline = end;
-    enum evidence web = probe_service(m, domains[i], "/", AI_WEB, &server, boot, wire,
-                                      deadline, latency);
-    valid = web == AI_CONFIRMED || (i != 2 && web == AI_UNKNOWN);
+    probe->services[i] = proof;
   }
+  for (unsigned i = 0; i < 3; i++)
+    if ((profile & (1U << i)) && probe->services[i] != AI_CONFIRMED) valid = false;
   upstream_free(&server);
   return valid;
 }
 
-static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
-               const struct bootstrap_servers *boot, uint8_t *wire) {
-  const char *url = m_str(previous, "url"), *name = m_str(previous, "name");
-  int64_t failures = m_int(previous, "failures");
-  const char *phase = "unavailable";
-  uint64_t best = UINT64_MAX, latency = 0;
-  if (*url && candidate_score(m, url, profile, boot, wire, &latency)) {
-    phase = "ready";
-    best = latency;
-  } else if (*url && failures < 1)
-    phase = "retry";
-  else {
-    J *providers = m_get(catalog, "providers");
-    for (size_t i = 0; providers && i < json_object_array_length(providers); i++) {
-      J *provider = json_object_array_get_idx(providers, i);
-      const char *candidate = m_str(provider, "url");
-      if (!strcmp(candidate, m_str(previous, "url"))) continue;
-      if (candidate_score(m, candidate, profile, boot, wire, &latency) && latency < best) {
-        phase = "ready";
-        best = latency;
-        url = candidate;
-        name = m_str(provider, "name");
-      }
+static size_t catalog_candidates(J *catalog, struct ai_candidate list[AI_MAX_CANDIDATES]) {
+  J *providers = m_get(catalog, "providers");
+  bool legacy = m_int(catalog, "schema") == 1;
+  size_t count = 0;
+  for (size_t i = 0; providers && i < json_object_array_length(providers); i++) {
+    J *provider = json_object_array_get_idx(providers, i);
+    if (m_get(provider, "enabled") && !m_bool(provider, "enabled")) continue;
+    J *endpoints = m_get(provider, "endpoints");
+    size_t n = legacy ? 1 : json_object_array_length(endpoints);
+    for (size_t j = 0; j < n && count < AI_MAX_CANDIDATES; j++) {
+      J *endpoint = legacy ? provider : json_object_array_get_idx(endpoints, j);
+      if (!strcmp(m_str(endpoint, "status"), "retired")) continue;
+      list[count++] = (struct ai_candidate){m_str(provider, "id"), m_str(provider, "name"),
+                                            m_str(endpoint, "url")};
     }
   }
-  bool ready = !strcmp(phase, "ready");
+  return count;
+}
+
+static void subscription_filename(const char *id, char name[80]) {
+  snprintf(name, 80, "dns-subscription-%.48s.json", id);
+}
+
+static J *subscription_cache(struct manager *m, J *source) {
+  char name[80];
+  subscription_filename(m_str(source, "id"), name);
+  J *cache = read_small(m, name);
+  if (cache && strcmp(m_str(cache, "url"), m_str(source, "url"))) {
+    json_object_put(cache);
+    return NULL;
+  }
+  return cache;
+}
+
+static J *find_subscription(struct manager *m, const char *id) {
+  J *sources = m_get(m->config, "dns_subscriptions");
+  if (!m_id(id) || !json_object_is_type(sources, json_type_array)) return NULL;
+  for (size_t i = 0; i < json_object_array_length(sources); i++) {
+    J *source = json_object_array_get_idx(sources, i);
+    if (!strcmp(m_str(source, "id"), id)) return source;
+  }
+  return NULL;
+}
+
+static bool append_subscription_url(J *urls, J *seen, const char *url, J *counts) {
+  m_num(counts, "received", m_int(counts, "received") + 1);
+  char key[352];
+  if (!endpoint_key(url, key)) return true;
+  if (m_get(seen, key)) {
+    m_num(counts, "duplicates", m_int(counts, "duplicates") + 1);
+    return true;
+  }
+  if (json_object_array_length(urls) >= AI_MAX_CANDIDATES) return false;
+  m_flag(seen, key, true);
+  json_object_array_add(urls, json_object_new_string(url));
+  return true;
+}
+
+static J *parse_subscription(char *data, J *counts) {
+  if (!strncmp(data, "\xef\xbb\xbf", 3)) data += 3;
+  data += strspn(data, " \t\r\n");
+  J *urls = json_object_new_array(), *seen = json_object_new_object();
+  bool valid = true;
+  if (*data == '{') {
+    J *catalog = m_json_parse(data);
+    valid = validate_catalog(catalog, false);
+    if (valid) {
+      struct ai_candidate candidates[AI_MAX_CANDIDATES];
+      size_t count = catalog_candidates(catalog, candidates);
+      for (size_t i = 0; i < count && valid; i++)
+        valid = append_subscription_url(urls, seen, candidates[i].url, counts);
+    }
+    if (catalog) json_object_put(catalog);
+  } else {
+    char *saved = NULL;
+    for (char *line = strtok_r(data, "\n", &saved); line && valid; line = strtok_r(NULL, "\n", &saved)) {
+      line += strspn(line, " \t\r");
+      size_t n = strlen(line);
+      while (n && strchr(" \t\r", line[n - 1])) line[--n] = 0;
+      if (*line && *line != '#') valid = append_subscription_url(urls, seen, line, counts);
+    }
+  }
+  json_object_put(seen);
+  if (valid && json_object_array_length(urls)) return urls;
+  json_object_put(urls);
+  return NULL;
+}
+
+static J *refresh_subscription(struct manager *m, J *source) {
+  const char *url = m_str(source, "url");
+  char name[80], path[4096];
+  subscription_filename(m_str(source, "id"), name);
+  int lock = catalog_lock(m, name);
+  if (lock < 0) {
+    m_error(m, "Подписка уже обновляется");
+    return NULL;
+  }
+  J *cache = subscription_cache(m, source);
+  if (!cache) cache = json_object_new_object();
+  struct buffer body = {0};
+  int code = 0;
+  J *meta = NULL, *entries = NULL, *counts = json_object_new_object();
+  int failed = m_fetch_dns_list(m, url, m_get(cache, "http"), false, &body, &meta, &code);
+  if (!failed && code == 200 && body.data && body.size <= AI_CATALOG_LIMIT && !memchr(body.data, 0, body.size))
+    entries = parse_subscription(body.data, counts);
+  free(body.data);
+  const char *message = "";
+  if (entries) {
+    m_num(cache, "received", m_int(counts, "received"));
+    m_num(cache, "duplicates", m_int(counts, "duplicates"));
+    m_num(cache, "valid", (int64_t)json_object_array_length(entries));
+    m_add(cache, "endpoints", entries);
+    m_add(cache, "http", meta);
+    meta = NULL;
+  } else if (failed)
+    message = m->error;
+  else if (code != 304 || !m_get(cache, "endpoints"))
+    message = "В подписке нет корректных DNS-адресов или превышен лимит";
+  json_object_put(counts);
+  if (meta) json_object_put(meta);
+  if (!*message) json_timestamp(cache, "updated", time(NULL));
+  json_timestamp(cache, "checked", time(NULL));
+  m_text(cache, "error", message);
+  m_text(cache, "url", url);
+  m_path(m, path, name);
+  if (m_json_save(path, cache)) m_text(cache, "error", "Не удалось записать кэш подписки");
+  close(lock);
+  return cache;
+}
+
+J *m_dns_subscription_status(struct manager *m, const char *id, bool refresh) {
+  if (*id || refresh) {
+    J *source = find_subscription(m, id);
+    if (!source) {
+      m_error(m, "DNS-подписка не найдена");
+      return NULL;
+    }
+    J *result = refresh ? refresh_subscription(m, source) : subscription_cache(m, source);
+    if (!result && !refresh) result = json_object_new_object();
+    return result;
+  }
+  J *sources = m_get(m->config, "dns_subscriptions"), *result = json_object_new_object();
+  for (size_t i = 0; sources && i < json_object_array_length(sources); i++) {
+    J *source = json_object_array_get_idx(sources, i), *cache = subscription_cache(m, source);
+    if (!cache) continue;
+    json_object_object_del(cache, "endpoints");
+    json_object_object_del(cache, "http");
+    m_add(result, m_str(source, "id"), cache);
+  }
+  return result;
+}
+
+void m_dns_catalog_tick(struct manager *m) {
+  char id[49] = "";
+  pthread_mutex_lock(&m->lock);
+  J *sources = m_get(m->config, "dns_subscriptions");
+  time_t now = time(NULL), oldest = now;
+  char config_path[4096];
+  struct stat config_stat = {0};
+  m_path(m, config_path, "config.json");
+  (void)stat(config_path, &config_stat);
+  for (size_t i = 0; sources && i < json_object_array_length(sources); i++) {
+    J *source = json_object_array_get_idx(sources, i);
+    if (!m_bool(source, "enabled")) continue;
+    char name[80], path[4096];
+    struct stat st;
+    subscription_filename(m_str(source, "id"), name);
+    m_path(m, path, name);
+    time_t updated = !stat(path, &st) && st.st_mtime <= now ? st.st_mtime : 0;
+    if (updated && updated <= config_stat.st_mtime) {
+      J *cache = subscription_cache(m, source);
+      if (!cache) updated = 0;
+      if (cache) json_object_put(cache);
+    }
+    if (updated < oldest && now - updated >= m_int(source, "interval_minutes") * 60) {
+      oldest = updated;
+      snprintf(id, sizeof(id), "%s", m_str(source, "id"));
+    }
+  }
+  if (!*id) {
+    char path[4096];
+    struct stat st;
+    m_path(m, path, AI_CATALOG);
+    if (stat(path, &st) || st.st_mtime > now || now - st.st_mtime >= 6 * 3600)
+      strcpy(id, "@catalog");
+  }
+  pthread_mutex_unlock(&m->lock);
+  if (*id && !m->stop) {
+    char *args[] = {"/proc/self/exe", "dns-catalog-refresh", m->dir, id, NULL};
+    struct buffer output = {0};
+    (void)m_exec(args[0], args, &output, 12);
+    free(output.data);
+  }
+}
+
+int m_dns_catalog_probe_main(int argc, char **argv) {
+  struct upstream server;
+  if (argc != 3 || !m_ai_url(argv[2]) || upstream_init(&server, argv[2])) return 2;
+  server.public_only = true;
+  const char *resolvers[] = {"1.1.1.1", "8.8.8.8", "[2606:4700:4700::1111]:53"};
+  struct bootstrap_servers bootstrap = {resolvers, 3};
+  uint8_t question[512], *answer = malloc(DNS_MAX_PACKET);
+  size_t query_length = dns_make_question(question, "example.com", 1, 0), answer_length = 0;
+  int result = !answer || transport_init(NULL) ||
+      upstream_exchange(&server, &bootstrap, NULL, question, query_length, answer, &answer_length,
+                        dns_now_ms() + 4500);
+  if (!result) {
+    unsigned code = dns_u16(answer + 2) & 15;
+    if (code != 0 && code != 3) result = 1;
+  }
+  upstream_free(&server);
+  transport_cleanup();
+  free(answer);
+  return result ? 1 : 0;
+}
+
+int m_dns_catalog_main(int argc, char **argv) {
+  if (argc != 4) return 2;
+  struct manager *m = calloc(1, sizeof(*m));
+  if (!m) return 1;
+  snprintf(m->dir, sizeof(m->dir), "%s", argv[2]);
+  J *result = NULL;
+  if (!strcmp(argv[3], "@catalog"))
+    result = catalog_load(m, true, false);
+  else {
+    char path[4096];
+    m_path(m, path, "config.json");
+    m->config = m_json_file(path);
+    J *source = find_subscription(m, argv[3]);
+    if (source && m_bool(source, "enabled")) result = refresh_subscription(m, source);
+    if (m->config) json_object_put(m->config);
+  }
+  int status = result ? 0 : 1;
+  if (result) json_object_put(result);
+  free(m);
+  transport_cleanup();
+  return status;
+}
+
+
+static uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
+                           unsigned profile, bool ok, time_t now) {
+  static const char *const services[] = {"chatgpt", "claude", "gemini"};
+  static const char *const evidence[] = {"failed", "unknown", "confirmed", "blocked"};
+  J *previous = m_get(history, url), *row = json_object_new_object();
+  unsigned consecutive = ok ? 0 : (unsigned)m_int(previous, "consecutive") + 1U;
+  if (consecutive > 6) consecutive = 6;
+  int64_t successes = m_int(previous, "successes"), failures = m_int(previous, "failures");
+  if (successes + failures >= 32) { successes /= 2; failures /= 2; }
+  successes += ok;
+  failures += !ok;
+  uint64_t latency = probe->dns_ok ? probe->latency / probe->dns_ok : 0;
+  m_num(row, "successes", successes);
+  m_num(row, "failures", failures);
+  m_num(row, "consecutive", consecutive);
+  m_num(row, "until", ok ? 0 : now + (30U << consecutive));
+  m_num(row, "at", now);
+  m_num(row, "latency_ms", (int64_t)latency);
+  m_num(row, "first_exchange_ms", (int64_t)probe->first_exchange_ms);
+  m_num(row, "connect_ms", (int64_t)probe->connect_ms);
+  m_num(row, "reused", probe->reused);
+  m_num(row, "dns_replies", probe->dns_ok);
+  m_num(row, "errors", probe->errors);
+  m_num(row, "timeouts", probe->timeouts);
+  m_flag(row, "encrypted_dns_ok", probe->dns_ok != 0);
+  m_flag(row, "service_tls_ok", probe->tls_ok != 0);
+  J *proof = json_object_new_object();
+  for (unsigned i = 0; i < 3; i++)
+    if (profile & (1U << i)) m_text(proof, services[i], evidence[probe->services[i]]);
+  m_add(row, "services", proof);
+  if (!previous && json_object_object_length(history) >= 8) {
+    const char *oldest = NULL;
+    int64_t timestamp = INT64_MAX;
+    json_object_object_foreach(history, key, value) {
+      if (m_int(value, "at") < timestamp) {
+        timestamp = m_int(value, "at");
+        oldest = key;
+      }
+    }
+    if (oldest) json_object_object_del(history, oldest);
+  }
+  m_add(history, url, row);
+  return latency + probe->connect_ms / 4U + probe->errors * 100U +
+         (probe->dns_ok - probe->reused) * 2U +
+         (uint64_t)(500 * failures / (successes + failures));
+}
+
+static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
+               const struct bootstrap_servers *boot, uint8_t *wire) {
+  struct ai_candidate current = { m_str(previous, "provider"), m_str(previous, "name"),
+                                 m_str(previous, "url") };
+  struct ai_candidate list[AI_MAX_CANDIDATES];
+  size_t count = catalog_candidates(catalog, list), cursor = count ?
+      (size_t)m_int(previous, "cursor") % count : 0, next_cursor = cursor;
+  for (size_t i = 0; i < count; i++)
+    if (!strcmp(current.url, list[i].url)) { current = list[i]; break; }
+  if (!m_ai_route(current.url, profile)) current = (struct ai_candidate){"", "", ""};
+  struct ai_candidate selected = current;
+  J *history = m_copy(m_get(previous, "history"));
+  if (!json_object_is_type(history, json_type_object)) {
+    if (history) json_object_put(history);
+    history = json_object_new_object();
+  }
+  struct ai_probe probe;
+  time_t now = time(NULL);
+  const char *phase = "unavailable", *reason = "no_confirmed_endpoint";
+  int64_t failures = m_int(previous, "failures");
+  bool current_ok = false;
+  if (*current.url) {
+    current_ok = candidate_score(m, current.url, profile, boot, wire, &probe);
+    save_probe(history, current.url, &probe, profile, current_ok, now);
+    if (current_ok) { phase = "ready"; reason = "reconfirmed"; }
+    else if (!failures) { phase = "retry"; reason = "checking_failure"; }
+  }
+  if (strcmp(phase, "retry") && count) {
+    unsigned budget = current_ok ? 1 : 8;
+    unsigned passes = *current.id && !current_ok ? 2 : 1;
+    for (unsigned pass = 0; pass < passes && budget; pass++) {
+      uint64_t best = UINT64_MAX;
+      for (size_t i = 0; i < count && budget; i++) {
+        size_t index = (cursor + i) % count;
+        struct ai_candidate candidate = list[index];
+        bool same_provider = *current.id && !strcmp(current.id, candidate.id);
+        int64_t until = m_int(m_get(history, candidate.url), "until");
+        if ((passes == 2 && same_provider != (pass == 0)) ||
+            (current_ok && !same_provider) || !strcmp(candidate.url, current.url) ||
+            (until > now && until <= now + 1920) || !m_ai_route(candidate.url, profile))
+          continue;
+        budget--;
+        next_cursor = (index + 1) % count;
+        bool ok = candidate_score(m, candidate.url, profile, boot, wire, &probe);
+        uint64_t score = save_probe(history, candidate.url, &probe, profile, ok, now);
+        if (!current_ok && ok && score < best) {
+          phase = "ready";
+          reason = same_provider ? "another_transport" : *current.url ? "another_provider" : "first_choice";
+          best = score;
+          selected = candidate;
+        }
+      }
+      if (best != UINT64_MAX) break;
+    }
+  }
+  bool ready = !strcmp(phase, "ready"), switched = strcmp(current.url, selected.url) != 0;
   J *result = json_object_new_object();
   m_text(result, "phase", phase);
-  if (m_ai_url(url)) {
-    m_text(result, "url", url);
-    m_text(result, "name", name);
+  m_text(result, "reason", reason);
+  if (*selected.url) {
+    m_text(result, "url", selected.url);
+    m_text(result, "name", selected.name);
+    m_text(result, "provider", selected.id);
+    m_text(result, "transport", ai_transports[endpoint_transport(selected.url)]);
+    J *record = m_get(history, selected.url);
+    if (record) {
+      m_num(result, "latency_ms", m_int(record, "latency_ms"));
+      m_add(result, "probe", json_object_get(record));
+    }
   }
-  if (ready) m_num(result, "latency_ms", (int64_t)best);
+  if (switched) json_timestamp(result, "switched", now);
+  else if (*m_str(previous, "switched")) m_text(result, "switched", m_str(previous, "switched"));
+  if (!switched && *m_str(previous, "switch_reason"))
+    m_text(result, "switch_reason", m_str(previous, "switch_reason"));
+  else if (switched) m_text(result, "switch_reason", reason);
+  m_add(result, "history", history);
+  m_num(result, "cursor", (int64_t)next_cursor);
   m_num(result, "failures", ready ? 0 : failures < 2 ? failures + 1 : 2);
-  time_t now = time(NULL);
   json_timestamp(result, "checked", now);
   m_num(result, "next", now + (ready ? 1800 : !strcmp(phase, "retry") ? 60 : 120));
   return result;
 }
 
+
 int m_ai_scan_main(int argc, char **argv) {
-  if (argc != 5 || strlen(argv[4]) != 1 || *argv[4] < '1' ||
-      *argv[4] >= '0' + DNS_AI_PROFILE_COUNT)
+  unsigned profile = argc == 5 ? dns_ai_profile(argv[4]) : 0;
+  if (!profile || profile >= DNS_AI_PROFILE_COUNT)
     return 2;
   struct manager *m = calloc(1, sizeof(*m));
   uint8_t *wire = malloc(DNS_MAX_PACKET);
@@ -347,8 +832,8 @@ int m_ai_scan_main(int argc, char **argv) {
   if (!boot.count) boot.count = 4;
   int result = 1;
   if (!transport_init(*cafile ? cafile : NULL)) {
-    J *state = read_small(m, AI_STATE), *catalog = catalog_load(m);
-    J *row = scan(m, (unsigned)(*argv[4] - '0'), m_get(state, argv[4]), catalog, &boot, wire);
+    J *state = read_small(m, AI_STATE), *catalog = catalog_load(m, false, false);
+    J *row = scan(m, profile, m_get(state, argv[4]), catalog, &boot, wire);
     puts(json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN));
     json_object_put(row);
     if (catalog) json_object_put(catalog);
@@ -368,15 +853,16 @@ static bool normal_mode(struct manager *m) {
   return normal;
 }
 
-int m_ai_apply_ready(struct manager *m, unsigned profiles) {
+int m_ai_apply_ready(struct manager *m, uint64_t profiles) {
   if (!normal_mode(m)) return 0;
   if (profiles & 1U)
     return m_error(m, "Добавьте в группу DNS-AI домены ChatGPT, Claude или Gemini");
   J *state = read_small(m, AI_STATE);
   bool ready = true;
   for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
-    char key[] = {(char)('0' + i), 0};
-    if ((profiles & (1U << i)) && !m_ai_url(m_str(m_get(state, key), "url")))
+    char key[12];
+    snprintf(key, sizeof(key), "%u", i);
+    if ((profiles & (UINT64_C(1) << i)) && !m_ai_route(m_str(m_get(state, key), "url"), i))
       ready = false;
   }
   if (state) json_object_put(state);
@@ -386,7 +872,7 @@ int m_ai_apply_ready(struct manager *m, unsigned profiles) {
 J *m_ai_status(struct manager *m) {
   J *result = json_object_new_object(), *groups = m_get(m->config, "groups");
   J *group_profiles = m_ai_group_profiles(m->config);
-  J *state = NULL;
+  J *state = NULL, *active = NULL;
   bool loaded = false, paused = false;
   for (size_t i = 0; i < json_object_array_length(groups); i++) {
     J *group = json_object_array_get_idx(groups, i);
@@ -395,13 +881,38 @@ J *m_ai_status(struct manager *m) {
       state = read_small(m, AI_STATE);
       paused = !m_get(m->config, "hosts_enabled") ||
                m_bool(m->config, "hosts_enabled") || !normal_mode(m);
+      if (!paused) active = m_ipc(m, "GET", "/ai-profiles", NULL);
       loaded = true;
     }
     const char *id = m_str(group, "id");
     unsigned profile = (unsigned)m_int(group_profiles, id);
-    char key[] = {(char)('0' + profile), 0};
-    J *row = m_copy(m_get(state, key));
-    if (!row) row = json_object_new_object();
+    char key[12];
+    snprintf(key, sizeof(key), "%u", profile);
+    J *saved = m_get(state, key), *row = json_object_new_object();
+    static const char *fields[] = {"url","name","phase","checked","switched","switch_reason","transport","probe"};
+    for (size_t j = 0; j < sizeof(fields) / sizeof(*fields); j++) {
+      J *value = m_get(saved, fields[j]);
+      if (value) m_add(row, fields[j], json_object_get(value));
+    }
+    const char *active_url = m_str(active, key);
+    if (*active_url) {
+      m_text(row, "active_url", active_url);
+      m_text(row, "active_transport", ai_transports[endpoint_transport(active_url)]);
+    }
+    J *history = m_get(saved, "history"), *alternatives = json_object_new_array();
+    if (json_object_is_type(history, json_type_object)) {
+      time_t now = time(NULL);
+      json_object_object_foreach(history, url, probe) {
+        if (!strcmp(url, m_str(saved, "url")) || m_int(probe, "consecutive") ||
+            !m_int(probe, "successes") || now-m_int(probe, "at") > 7200)
+          continue;
+        J *alt = json_object_new_object();
+        m_text(alt, "url", url);
+        m_text(alt, "transport", ai_transports[endpoint_transport(url)]);
+        json_object_array_add(alternatives, alt);
+      }
+    }
+    m_add(row, "alternatives", alternatives);
     if (paused || !m_bool(group, "enabled"))
       m_text(row, "phase", "paused");
     else if (!profile)
@@ -411,20 +922,21 @@ J *m_ai_status(struct manager *m) {
     m_add(result, id, row);
   }
   if (state) json_object_put(state);
+  if (active) json_object_put(active);
   if (group_profiles) json_object_put(group_profiles);
   return result;
 }
 
 void m_ai_tick(struct manager *m) {
   pthread_mutex_lock(&m->lock);
-  unsigned desired = 0;
+  uint64_t desired = 0;
   J *groups = m_get(m->config, "groups");
   if (m_get(m->config, "hosts_enabled") && !m_bool(m->config, "hosts_enabled")) {
     J *group_profiles = m_ai_group_profiles(m->config);
     for (size_t i = 0; i < json_object_array_length(groups); i++) {
       J *g = json_object_array_get_idx(groups, i);
       if (m_bool(g, "ai_dns") && m_bool(g, "enabled"))
-        desired |= 1U << m_int(group_profiles, m_str(g, "id"));
+        desired |= UINT64_C(1) << m_int(group_profiles, m_str(g, "id"));
     }
     if (group_profiles) json_object_put(group_profiles);
   }
@@ -437,14 +949,14 @@ void m_ai_tick(struct manager *m) {
     return;
   }
   J *active = m_ipc(m, "GET", "/ai-profiles", NULL);
-  unsigned applied = (unsigned)m_int(active, "profiles");
+  uint64_t applied = (uint64_t)m_int(active, "profiles");
   if (active) {
     m->ai_polled = true;
     m->ai_applied = applied;
     m->ai_snapshot_inode = inode;
   }
-  unsigned profiles = applied | (desired && normal_mode(m) ? desired : 0U);
-  J *state = (profiles & ~1U) ? read_small(m, AI_STATE) : NULL;
+  uint64_t profiles = applied | (desired && normal_mode(m) ? desired : 0U);
+  J *state = (profiles & ~UINT64_C(1)) ? read_small(m, AI_STATE) : NULL;
   if (!json_object_is_type(state, json_type_object)) {
     if (state) json_object_put(state);
     state = NULL;
@@ -453,10 +965,11 @@ void m_ai_tick(struct manager *m) {
   int64_t earliest = INT64_MAX, now = time(NULL);
   bool reload = false;
   for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
-    if (!(profiles & (1U << i))) continue;
-    char key[] = {(char)('0' + i), 0};
+    if (!(profiles & (UINT64_C(1) << i))) continue;
+    char key[12];
+    snprintf(key, sizeof(key), "%u", i);
     J *row = m_get(state, key);
-    if ((applied & (1U << i)) && m_ai_url(m_str(row, "url")) &&
+    if ((applied & (UINT64_C(1) << i)) && m_ai_route(m_str(row, "url"), i) &&
         strcmp(m_str(active, key), m_str(row, "url")))
       reload = true;
     int64_t next = m_int(row, "next");
@@ -477,7 +990,8 @@ void m_ai_tick(struct manager *m) {
     if (state) json_object_put(state);
     return;
   }
-  char key[] = {(char)('0' + due), 0};
+  char key[12];
+  snprintf(key, sizeof(key), "%u", due);
   char *args[] = {"/proc/self/exe", "ai-dns-scan", m->dir, m->conf, key, NULL};
   struct buffer output = {0};
   int failed = m_exec(args[0], args, &output, AI_SCAN_SECONDS);
@@ -499,7 +1013,7 @@ void m_ai_tick(struct manager *m) {
     row = NULL;
     char path[4096];
     m_path(m, path, AI_STATE);
-    if (!m_json_save(path, state) && changed && (applied & (1U << due))) {
+    if (!m_json_save(path, state) && changed && (applied & (UINT64_C(1) << due))) {
       J *reply = m_ipc(m, "POST", "/reload", NULL);
       if (reply) json_object_put(reply);
     }

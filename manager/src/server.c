@@ -17,7 +17,8 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
-extern const unsigned char *m_asset(const char *, size_t *, const char **);
+#include "puff.h"
+extern const unsigned char *m_asset(const char *, size_t *, size_t *, const char **);
 extern const unsigned char smartdns_builtin_hosts[];
 extern const size_t smartdns_builtin_hosts_size;
 static struct manager *active_manager;
@@ -57,12 +58,15 @@ void m_http_reply(int fd, const struct response *response) {
            response->status == 404 ? "Not Found" : "Bad Request",
            response->type ? response->type : "application/octet-stream",
            response->body.size);
+  if (response->static_asset) m_buffer(&output, "Vary: Accept-Encoding\r\n", 23);
+  if (response->gzip_asset) m_buffer(&output, "Content-Encoding: gzip\r\n", 24);
   if (response->filename)
     m_printf(&output, "Content-Disposition: attachment; filename=%s\r\n",
              response->filename);
   m_buffer(&output, "\r\n", 2);
   if (!socket_send(fd, output.data, output.size))
-    socket_send(fd, response->body.data, response->body.size);
+    socket_send(fd, response->gzip_asset ? (const char *)response->gzip_asset : response->body.data,
+                response->body.size);
   free(output.data);
 }
 /* A router IP in the URL prevents a DNS-rebound site from authorizing removal. */
@@ -82,6 +86,62 @@ static bool router_authority(int fd, const char *host, size_t size) {
   return n > 0 && (size_t)n < sizeof(authority) && size == (size_t)n &&
       !memcmp(host, authority, size);
 }
+static bool accepts_gzip(const char *value, const char *end) {
+  while (value < end) {
+    const char *next = memchr(value, ',', (size_t)(end - value));
+    if (!next) next = end;
+    while (value < next && (*value == ' ' || *value == '\t')) value++;
+    const char *token = value;
+    while (token < next && *token != ';' && *token != ' ' && *token != '\t') token++;
+    if (token - value == 4 && !strncasecmp(value, "gzip", 4)) {
+      while (token < next && (*token == ' ' || *token == '\t')) token++;
+      if (token == next) return true;
+      if (*token++ != ';') return false;
+      while (token < next && (*token == ' ' || *token == '\t')) token++;
+      if (next - token < 3 || (token[0] != 'q' && token[0] != 'Q') || token[1] != '=')
+        return false;
+      if (token[2] == '1') return true;
+      if (token[2] == '0' && next - token > 4 && token[3] == '.')
+        for (const char *q = token + 4; q < next && *q >= '0' && *q <= '9'; q++)
+          if (*q != '0') return true;
+      return false;
+    }
+    value = next < end ? next + 1 : end;
+  }
+  return false;
+}
+
+static int load_asset(struct response *response, const char *name, bool gzip) {
+  size_t size = 0, plain = 0;
+  const char *type = NULL;
+  const unsigned char *asset = m_asset(name, &size, &plain, &type);
+  if (!asset || size < 18) return -1;
+  if (gzip) {
+    response->static_asset = true;
+    response->type = type;
+    response->gzip_asset = asset;
+    response->body.size = size;
+    return 0;
+  }
+  unsigned char *decoded = malloc(plain);
+  if (!decoded) return -1;
+  unsigned long output_size = plain, compressed_size = size - 18;
+  /* The embedded gzip header is generated without optional fields.
+     puff initializes its shared tables on first use. */
+  static pthread_mutex_t inflate_lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&inflate_lock);
+  int result = puff(decoded, &output_size, asset + 10, &compressed_size);
+  pthread_mutex_unlock(&inflate_lock);
+  if (result || output_size != plain || compressed_size != size - 18) {
+    free(decoded);
+    return -1;
+  }
+  response->static_asset = true;
+  response->type = type;
+  response->body = (struct buffer){(char *)decoded, plain, plain};
+  return 0;
+}
+
 static void serve_client(struct http_pool *pool, int fd) {
   char headers[16384];
   size_t used = 0, header_size = 0;
@@ -118,7 +178,7 @@ static void serve_client(struct http_pool *pool, int fd) {
   const char *host = NULL;
   size_t host_size = 0;
   bool length_seen = false, host_duplicate = false;
-  bool update_header = false, update_site = true;
+  bool update_header = false, update_site = true, gzip = false;
   for (char *line = strstr(headers, "\r\n");
        line && line < headers + header_size - 2;) {
     line += 2;
@@ -148,6 +208,8 @@ static void serve_client(struct http_pool *pool, int fd) {
           ((end - value == 11 && !memcmp(value, "same-origin", 11)) ||
            (end - value == 4 && !memcmp(value, "none", 4)));
     }
+    if (!strncasecmp(line, "Accept-Encoding:", 16))
+      gzip |= accepts_gzip(line + 16, end);
     if (!strncasecmp(line, "Content-Length:", 15)) {
       if (length_seen)
         goto done;
@@ -204,13 +266,7 @@ static void serve_client(struct http_pool *pool, int fd) {
     if (query)
       *query = 0;
     const char *name = !strcmp(path, "/") ? "index.html" : path + 1;
-    size_t n = 0;
-    const char *type = NULL;
-    const unsigned char *asset = m_asset(name, &n, &type);
-    if (asset) {
-      response.type = type;
-      m_buffer(&response.body, asset, n);
-    } else {
+    if (load_asset(&response, name, gzip)) {
       response.status = 404;
       m_buffer(&response.body, "Not found", 9);
     }
@@ -247,7 +303,7 @@ static void *http_worker(void *context) {
 }
 static void *scheduler(void *context) {
   struct manager *m = context;
-  uint64_t next = 0, ai_next = 0;
+  uint64_t next = 0, ai_next = 0, catalog_next = dns_now_ms() + 15000;
   while (!m->stop) {
     if (dns_now_ms() >= next) {
       next = dns_now_ms() + 60000;
@@ -271,6 +327,10 @@ static void *scheduler(void *context) {
         json_object_put(sources);
       }
       pthread_mutex_unlock(&m->lock);
+    }
+    if (!m->stop && dns_now_ms() >= catalog_next) {
+      m_dns_catalog_tick(m);
+      catalog_next = dns_now_ms() + 60000;
     }
     if (!m->stop && dns_now_ms() >= ai_next) {
       m_ai_tick(m);
@@ -405,6 +465,10 @@ static int serve(struct manager *m) {
 }
 int manager_main(int argc, char **argv) {
   const char *mode = argc > 1 ? argv[1] : "serve";
+  if (!strcmp(mode, "dns-catalog-probe"))
+    return m_dns_catalog_probe_main(argc, argv);
+  if (!strcmp(mode, "dns-catalog-refresh"))
+    return m_dns_catalog_main(argc, argv);
   if (!strcmp(mode, "ai-dns-scan"))
     return m_ai_scan_main(argc, argv);
   if (!strcmp(mode, "web-update") || !strcmp(mode, "web-uninstall") ||

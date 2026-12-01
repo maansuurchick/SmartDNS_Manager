@@ -12,17 +12,20 @@ static int fake_https(struct manager *, const char *, const char *, uint64_t,
 static int fake_exec(const char *, char *const[], struct buffer *, unsigned);
 static J *fake_ipc(struct manager *, const char *, const char *, J *);
 static J *fake_profile(struct manager *);
+static int fake_list(struct manager *, const char *, J *, bool, struct buffer *, J **, int *);
 #define upstream_exchange fake_dns
 #define m_https_probe fake_https
 #define m_exec fake_exec
 #define m_ipc fake_ipc
 #define m_profile fake_profile
+#define m_fetch_dns_list fake_list
 #include "../../manager/src/ai_dns.c"
 #undef upstream_exchange
 #undef m_https_probe
 #undef m_exec
 #undef m_ipc
 #undef m_profile
+#undef m_fetch_dns_list
 
 static const char fast[] = "https://fast.example.net/dns-query";
 static const char full[] = "https://full.example.net/dns-query";
@@ -30,6 +33,9 @@ static const char reserve[] = "https://reserve.example.net/dns-query";
 static unsigned ipv6_checks, scans, reloads;
 static bool full_down, reserve_down, ipv6_only, ipv6_block;
 static const char *running_url = "";
+static unsigned fetched;
+static const char catalog_fixture[] = "{\"schema\":2,\"providers\":[{\"id\":\"full\",\"name\":\"Full\","
+    "\"endpoints\":[{\"protocol\":\"doh\",\"url\":\"https://full.example.net/dns-query\"}]}]}";
 
 static int fake_dns(struct upstream *server, const struct bootstrap_servers *boot, const char *ca,
                     const uint8_t *query, size_t size, uint8_t wire[DNS_MAX_PACKET],
@@ -111,6 +117,24 @@ static J *fake_profile(struct manager *m) {
     return m_json_parse("{\"mode\":\"normal\"}");
 }
 
+static int fake_list(struct manager *m, const char *url, J *previous, bool force,
+                     struct buffer *body, J **metadata, int *code) {
+    (void)m;
+    assert(!strcmp(url, AI_CATALOG_URL) && !force);
+    fetched++;
+    *metadata = json_object_new_object();
+    m_text(*metadata, "etag", "fixture-etag");
+    assert(fetched == 1 || !strcmp(m_str(previous, "etag"), "fixture-etag"));
+    if (fetched == 3) {
+        *code = 304;
+        return 0;
+    }
+    if (fetched == 4) return -1;
+    *code = 200;
+    const char *data = fetched == 1 ? catalog_fixture : "{\"schema\":2,\"providers\":[]}";
+    return m_buffer(body, data, strlen(data));
+}
+
 int main(void) {
     struct manager m = {0};
     struct bootstrap_servers boot = {0};
@@ -121,13 +145,24 @@ int main(void) {
         "{\"id\":\"full\",\"name\":\"Full\",\"url\":\"https://full.example.net/dns-query\"},"
         "{\"id\":\"reserve\",\"name\":\"Reserve\",\"url\":\"https://reserve.example.net/dns-query\"}]}");
     assert(catalog_valid(catalog) && !m_ai_url("https://127.0.0.1/dns-query") &&
-           !m_ai_url("https://example.net:8443/dns-query") && !m_ai_url("https://example.net/dns-query?x=1"));
+           m_ai_url("https://example.net:8443/dns-query") && !m_ai_url("https://example.net/dns-query?x=1"));
     assert(domain_profile("*.openai.com") == 1 && domain_profile("notopenai.com") == 0 &&
            domain_profile("api.anthropic.com") == 2 && domain_profile("generativelanguage.googleapis.com") == 4);
     assert(domain_profile("*.oaistatsig.com") == 1 && domain_profile("cdn.openaimerge.com") == 1 &&
            domain_profile("bridge.claudeusercontent.com") == 2 && domain_profile("gemini.gstatic.com") == 4 &&
            domain_profile("cloudaicompanion.googleapis.com") == 4 && domain_profile("cloudcode-pa.googleapis.com") == 4 &&
            domain_profile("accounts.google.com") == 0);
+    assert(domain_profile("www.chat.com") == 1 && domain_profile("ws.chatgpt.com") == 1 &&
+           domain_profile("notchat.com") == 0);
+    assert(domain_profile("*.livepreview.claude.app") == 2 && domain_profile("*.claudemcpcontent.com") == 2);
+    assert(domain_profile("*.antigravity.google.com") == 4 && domain_profile("aicode.googleapis.com") == 4 &&
+           domain_profile("daily-cloudcode-pa.googleapis.com") == 4 &&
+           domain_profile("businessaicode.eu.rep.googleapis.com") == 4 &&
+           domain_profile("aiplatform.us.rep.googleapis.com") == 4 &&
+           domain_profile("us-discoveryengine.mtls.googleapis.com") == 4);
+    assert(domain_profile("antigravity-cli-auto-updater-974169037036.us-central1.run.app") == 4 &&
+           domain_profile("other.us-central1.run.app") == 0 && domain_profile("storage.googleapis.com") == 0 &&
+           domain_profile("oauth2.googleapis.com") == 0 && domain_profile("mail.google.com") == 0);
     assert(http_evidence(AI_TRACE, 200, "loc=RU\n", false) == AI_BLOCKED &&
            http_evidence(AI_TRACE, 200, "xloc=DE\n", false) == AI_UNKNOWN &&
            http_evidence(AI_WEB, 403, "", true) == AI_UNKNOWN &&
@@ -158,12 +193,62 @@ int main(void) {
     assert(!*m_str(row, "url"));
     json_object_put(row);
     json_object_put(catalog);
+    assert(dns_ai_profile("0") == 0 && dns_ai_profile("39") == 39);
+    assert(dns_ai_profile("40") == DNS_AI_PROFILE_COUNT && dns_ai_profile("32") == DNS_AI_PROFILE_COUNT &&
+           dns_ai_profile("07") == DNS_AI_PROFILE_COUNT);
+    assert(m_ai_route("h3://resolver.example.net:9443/dns-query", 9));
+    assert(!m_ai_route("https://resolver.example.net/dns-query", 9));
+    assert(!m_ai_url("h3://resolver.example.net") && !m_ai_url("h3://resolver.example.net:0/dns-query") &&
+           !m_ai_url("h3://resolver.example.net/") && !m_ai_url("h3://[::1]/dns-query") &&
+           !m_ai_url("h3://user@resolver.example.net/dns-query") && !m_ai_url("h3://resolver.example.net/dns-query#fragment"));
+    const char *h3_url = "h3://full.example.net/dns-query";
+    catalog = m_json_parse(
+        "{\"schema\":2,\"providers\":["
+        "{\"id\":\"full\",\"name\":\"Full\",\"endpoints\":["
+        "{\"protocol\":\"doh3\",\"url\":\"h3://full.example.net/dns-query\"},"
+        "{\"protocol\":\"doh\",\"url\":\"https://full.example.net/dns-query\"}]}]}");
+    assert(catalog_valid(catalog));
+    assert(!m_ai_transport("auto") && m_ai_transport("dot") == 4 && m_ai_transport("udp") < 0);
+    ipv6_block = false;
+    row = scan(&m, 9, NULL, catalog, &boot, wire);
+    assert(!strcmp(m_str(row, "url"), h3_url));
+    reserve_down = true;
+    retry = scan(&m, 1, row, catalog, &boot, wire);
+    assert(!strcmp(m_str(retry, "phase"), "retry"));
+    J *fallback = scan(&m, 1, retry, catalog, &boot, wire);
+    assert(!strcmp(m_str(fallback, "url"), full) &&
+           !strcmp(m_str(fallback, "switch_reason"), "another_transport"));
+    json_object_put(fallback);
+    json_object_put(retry);
+    json_object_put(row);
+    json_object_put(catalog);
     free(wire);
+
+    J *counts = json_object_new_object();
+    char list[] = "# DNS\r\n h3://DNS.example.net/dns-query \r\nh3://dns.example.net:443/dns-query\n"
+                  "tls://dns.example.net\nhttps://127.0.0.1/dns-query\n";
+    J *urls = parse_subscription(list, counts);
+    assert(json_object_array_length(urls) == 2 && m_int(counts, "duplicates") == 1 &&
+           m_int(counts, "received") == 4);
+    json_object_put(urls);
+    char malformed[] = "{\"schema\":3,\"providers\":[]}";
+    assert(!parse_subscription(malformed, counts));
+    json_object_put(counts);
 
     char directory[] = "/tmp/sdm-ai-test.XXXXXX";
     assert(mkdtemp(directory));
     snprintf(m.dir, sizeof(m.dir), "%s", directory);
     assert(!pthread_mutex_init(&m.lock, NULL));
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+        J *result = m_ai_catalog_status(&m, true);
+        assert(!m_bool(result, "builtin") && *m_str(result, "updated"));
+        assert((!*m_str(result, "error")) == (attempt == 0 || attempt == 2));
+        J *expected = m_json_parse(catalog_fixture);
+        assert(json_object_equal(m_get(result, "catalog"), expected));
+        json_object_put(expected);
+        json_object_put(result);
+    }
+    assert(fetched == 4);
     m.config = m_json_parse("{\"hosts_enabled\":false,\"groups\":["
         "{\"id\":\"ai\",\"enabled\":true,\"ai_dns\":true}],"
         "\"rule_groups\":{\"chatgpt.com\":\"ai\",\"*.claude.ai\":\"ai\",\"gemini.google.com\":\"ai\"}}");
@@ -179,6 +264,10 @@ int main(void) {
     pthread_mutex_destroy(&m.lock);
     char path[4096];
     m_path(&m, path, AI_STATE);
+    assert(!unlink(path));
+    m_path(&m, path, AI_CATALOG);
+    assert(!unlink(path));
+    m_path(&m, path, AI_CATALOG ".lock");
     assert(!unlink(path) && !rmdir(directory));
     return 0;
 }

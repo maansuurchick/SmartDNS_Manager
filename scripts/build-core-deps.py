@@ -16,6 +16,8 @@ SOURCES = {
                 "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"),
     "ngtcp2": ("1.26.0", "https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.gz",
                "85174d674e7f8fd911a827c6e483fd417b21b1f54d7853dac464cee446c8d35f"),
+    "nghttp3": ("1.19.0", "https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.gz",
+               "0dc9a55d38ca04c282524bfecdc5e31d393a4bb430200263dd06a87801a150af"),
     "json-c": ("0.19", "https://github.com/json-c/json-c/releases/download/json-c-0.19-20260627/json-c-0.19.tar.gz",
                "37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de"),
     "zig": ("0.12.1", "https://ziglang.org/download/0.12.1/zig-linux-x86_64-0.12.1.tar.xz",
@@ -119,10 +121,11 @@ def build(root, architecture, jobs):
         if '#  define OPENSSL_THREADS' not in (prefix / 'include/openssl/configuration.h').read_text():
             raise RuntimeError('OpenSSL threading support missing')
         thread_stamp.write_text('OpenSSL threads enabled\n')
-    for name in ("ngtcp2", "json-c"):
+    for name in ("ngtcp2", "nghttp3", "json-c"):
         src = source(root, name)
         directory = target / name
-        marker = prefix / ("lib/libngtcp2_crypto_ossl.a" if name == "ngtcp2" else "lib/libjson-c.a")
+        archive_name = {"ngtcp2": "libngtcp2_crypto_ossl.a", "nghttp3": "libnghttp3.a", "json-c": "libjson-c.a"}
+        marker = prefix / "lib" / archive_name[name]
         fixed = prefix / "json-c-f291fa8.stamp"
         if marker.exists() and (name != "json-c" or fixed.exists()):
             continue
@@ -135,6 +138,8 @@ def build(root, architecture, jobs):
                      "-DENABLE_OPENSSL=ON", "-DENABLE_GNUTLS=OFF", "-DENABLE_BORINGSSL=OFF",
                      "-DENABLE_PICOTLS=OFF", "-DOPENSSL_ROOT_DIR=" + str(prefix),
                      "-DOPENSSL_USE_STATIC_LIBS=TRUE"]
+        elif name == "nghttp3":
+            args += ["-DENABLE_LIB_ONLY=ON", "-DENABLE_STATIC_LIB=ON", "-DENABLE_SHARED_LIB=OFF"]
         else:
             args += ["-DDISABLE_WERROR=ON", "-DENABLE_THREADING=ON", "-DBUILD_APPS=OFF"]
         run(args, env=env, log=target / f"{name}-config.log")

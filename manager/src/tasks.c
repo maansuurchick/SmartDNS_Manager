@@ -79,14 +79,7 @@ int m_remote_task(struct manager *m, const char *method, const char *target,
     unlink(path);
     return -1;
   }
-  char executable[4096];
-  ssize_t length =
-      readlink("/proc/self/exe", executable, sizeof(executable) - 1);
-  if (length < 0) {
-    unlink(path);
-    return -1;
-  }
-  executable[length] = 0;
+  char executable[] = "/proc/self/exe";
   char *arguments[] = {executable,     "rpc-task", "--data",     m->dir,
                        "--dns-config", m->conf,    "--dns-init", m->init,
                        "--request",    path,       NULL};

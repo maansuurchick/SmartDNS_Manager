@@ -39,8 +39,20 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    time.sleep(.05)
   else:raise AssertionError('panel not ready')
   assert status['dns_ok'] and status['dns_running'] and status['version']==VERSION,status
-  assert b'{{MANAGER_VERSION}}' not in request(base,'/',raw=True)
+  page = request(base,'/',raw=True)
+  assert b'{{MANAGER_VERSION}}' not in page
+  compressed = request(base,'/',raw=True,headers={'Accept-Encoding':'br, gzip;q=1.0'})
+  assert gzip.decompress(compressed) == page
+  assert request(base,'/',raw=True,headers={'Accept-Encoding':'gzip;q=0, br'}) == page
   for asset in ['app.js','observe.js','update.js','style.css','diagnostics.css','dashboard.css']:assert len(request(base,'/'+asset,raw=True))>100
+  catalog = request(base,'/api/dns-catalog')
+  assert catalog['catalog']['schema'] == 2 and catalog['catalog']['providers']
+  subscription = {'id':'fixture-dns','name':'Local test','url':'https://example.com/dns.txt','enabled':False,'interval_minutes':30}
+  cfg['dns_subscriptions'] = [subscription]
+  request(base,'/api/config','PUT',cfg)
+  assert request(base,'/api/config')['dns_subscriptions'] == [subscription]
+  assert request(base,'/api/dns-subscriptions') == {}
+  assert request(base,'/api/dns-subscriptions?id=fixture-dns') == {}
   update=request(base,'/api/manager-update/status')
   assert update['current']==VERSION and update['stage']=='idle' and update['supported'] is False
   request(base,'/api/manager-update/upload','POST',b'\x1f\x8b\x00',expected=403)

@@ -3,12 +3,17 @@ package coretest
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,11 +21,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 func TestNativeEncryptedDNS(t *testing.T) {
@@ -42,9 +49,10 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 		t.Skip("set SMARTDNS_C11_BINARY to test the C11 development executable")
 	}
 	binaryPath, _ = filepath.Abs(binaryPath)
-	for _, protocol := range []string{"https", "tls", "quic"} {
+	for _, protocol := range []string{"https", "tls", "quic", "h3"} {
 		t.Run(protocol, func(t *testing.T) {
 			dir := t.TempDir()
+			var h3Exchanges, h3Connections atomic.Int64
 			reply := func(query *dns.Msg) *dns.Msg {
 				answer := new(dns.Msg).SetReply(query)
 				answer.Answer = []dns.RR{&dns.A{
@@ -60,8 +68,30 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 					w.WriteHeader(400)
 					return
 				}
-				wire, _ = reply(query).Pack()
+				answer := reply(query)
 				w.Header().Set("Content-Type", "application/dns-message")
+				if r.ProtoMajor == 3 {
+					h3Exchanges.Add(1)
+					switch query.Question[0].Name {
+					case "bad-http.test.":
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					case "bad-mime.test.":
+						w.Header().Set("Content-Type", "text/plain")
+					case "broken-wire.test.":
+						_, _ = w.Write([]byte{0, 0, 1})
+						return
+					case "missing.test.":
+						answer.SetRcode(query, dns.RcodeNameError)
+						answer.Answer = nil
+					case "reset.test.":
+						panic(http.ErrAbortHandler)
+					case "timeout.test.":
+						<-r.Context().Done()
+						return
+					}
+				}
+				wire, _ = answer.Pack()
 				_, _ = w.Write(wire)
 			}))
 			cert.Listener.Close()
@@ -80,8 +110,24 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 			}
 			transport := cert.TLS.Clone()
 			endpoint := cert.URL + "/dns-query"
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
+			if protocol == "h3" {
+				packet, err := net.ListenPacket("udp", net.JoinHostPort(host, "0"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer packet.Close()
+				server := &http3.Server{TLSConfig: transport, Handler: cert.Config.Handler,
+					ConnContext: func(ctx context.Context, _ quic.Connection) context.Context {
+						h3Connections.Add(1)
+						return ctx
+					},
+				}
+				go server.Serve(packet)
+				defer server.Close()
+				endpoint = "h3://" + packet.LocalAddr().String() + "/dns-query"
+			}
 			if protocol == "tls" {
 				listener, err := tls.Listen("tcp", net.JoinHostPort(host, "0"), transport)
 				if err != nil {
@@ -151,7 +197,11 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 			if err := os.WriteFile(hosts, []byte("1.1.1.1 local.test\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			content := fmt.Sprintf("listen %s\nhosts %s\nupstream %s\nca_file %s\n", address, hosts, endpoint, ca)
+			upstreams := "upstream " + endpoint
+			if protocol == "h3" && host == "::1" {
+				upstreams = "upstream tls://[::1]:1\nfallback " + endpoint
+			}
+			content := fmt.Sprintf("listen %s\nhosts %s\n%s\nca_file %s\n", address, hosts, upstreams, ca)
 			if err := os.WriteFile(config, []byte(content), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -246,6 +296,32 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 				t.Error(failure)
 			}
 
+			if protocol == "h3" {
+				if h3Exchanges.Load() < 80 || h3Connections.Load() >= h3Exchanges.Load()/2 {
+					t.Fatalf("HTTP/3 connections weren't reused: %d connections for %d queries",
+						h3Connections.Load(), h3Exchanges.Load())
+				}
+				cases := map[string]int{
+					"missing.test.":     dns.RcodeNameError,
+					"bad-http.test.":    dns.RcodeServerFailure,
+					"bad-mime.test.":    dns.RcodeServerFailure,
+					"broken-wire.test.": dns.RcodeServerFailure,
+					"reset.test.":       dns.RcodeServerFailure,
+					"timeout.test.":     dns.RcodeServerFailure,
+				}
+				for name, expected := range cases {
+					r, _, err := client.Exchange(new(dns.Msg).SetQuestion(name, dns.TypeA), address)
+					if err != nil || r == nil || r.Rcode != expected {
+						t.Fatalf("HTTP/3 %s: got %v, %v, want rcode %d", name, r, err, expected)
+					}
+					recovery := "recovered-after-" + name
+					r, _, err = client.Exchange(new(dns.Msg).SetQuestion(recovery, dns.TypeA), address)
+					if err != nil || r == nil || len(r.Answer) != 1 {
+						t.Fatalf("HTTP/3 did not recover after %s: %v, %v", name, r, err)
+					}
+				}
+			}
+
 			httpTransport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", config+".sock")
 			}}
@@ -277,6 +353,116 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 			res.Body.Close()
 			if err != nil || res.StatusCode != 200 || explanation.Path != "hosts" || !explanation.Diagnostic {
 				t.Fatalf("native explain failed: %+v, %v", explanation, err)
+			}
+			if protocol == "h3" {
+				content := "# smartdns-disable-local\n# smartdns-group routed.test h3-group\n" +
+					"# smartdns-group-dns h3-group " + endpoint + "\n"
+				if err := os.WriteFile(hosts, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+				res, err := control.Post("http://localhost/reload", "application/json", http.NoBody)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res.Body.Close()
+				var group struct {
+					Path, Group, Upstream string
+				}
+				for i := 0; i < 30; i++ {
+					res, err := control.Post("http://localhost/explain", "application/json", bytes.NewBufferString(
+						`{"domain":"routed.test","type":"A"}`))
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = json.NewDecoder(res.Body).Decode(&group)
+					res.Body.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if group.Group == "h3-group" {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				if group.Group != "h3-group" || group.Upstream != endpoint || group.Path != "group" {
+					t.Fatalf("HTTP/3 group did not use its route: %+v", group)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeHTTP3RejectsBadHandshake(t *testing.T) {
+	binaryPath := nativeBinary(t)
+	for _, test := range []string{"wrong-alpn", "wrong-name", "expired-certificate"} {
+		t.Run(test, func(t *testing.T) {
+			dir := t.TempDir()
+			public, private, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			certificate := &x509.Certificate{
+				SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "HTTP/3 fixture"},
+				NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+				IsCA: true, BasicConstraintsValid: true,
+				KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+			}
+			if test == "wrong-name" {
+				certificate.IPAddresses = []net.IP{net.ParseIP("127.0.0.2")}
+			}
+			if test == "expired-certificate" {
+				certificate.NotAfter = now.Add(-time.Minute)
+			}
+			der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, public, private)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ca := filepath.Join(dir, "ca.pem")
+			if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			tlsConfig := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: private}}}
+			packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer packet.Close()
+			if test == "wrong-alpn" {
+				tlsConfig.NextProtos = []string{"doq"}
+				listener, err := quic.Listen(packet, tlsConfig, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+			} else {
+				server := &http3.Server{TLSConfig: tlsConfig, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					t.Error("HTTP/3 request arrived despite invalid certificate")
+					w.WriteHeader(http.StatusBadRequest)
+				})}
+				go server.Serve(packet)
+				defer server.Close()
+			}
+			probe, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			address := probe.Addr().String()
+			probe.Close()
+			config := filepath.Join(dir, "dns.conf")
+			endpoint := "h3://" + packet.LocalAddr().String() + "/dns-query"
+			content := fmt.Sprintf("listen %s\nupstream %s\nca_file %s\n", address, endpoint, ca)
+			if err := os.WriteFile(config, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, stop := launchNative(t, binaryPath, config)
+			defer stop()
+			client := &dns.Client{Timeout: 5 * time.Second}
+			response, _, err := client.Exchange(new(dns.Msg).SetQuestion("invalid-handshake.test.", dns.TypeA), address)
+			if err != nil || response == nil || response.Rcode != dns.RcodeServerFailure {
+				t.Fatalf("expected SERVFAIL after invalid handshake; got %v, %v", response, err)
 			}
 		})
 	}

@@ -204,7 +204,7 @@ static int config_read(const char *path, struct configuration *c) {
         size_t suffix_size=strlen(suffix);
         if (n<=suffix_size || strcmp(c->gateway.host+n-suffix_size,suffix) ||
             !strcmp(c->gateway.host,"dns.cloudflare-gateway.com") ||
-            c->gateway.protocol==DNS_DOQ ||
+            (c->gateway.protocol!=DNS_DOT && c->gateway.protocol!=DNS_DOH) ||
             (c->gateway.protocol==DNS_DOH && strcmp(c->gateway.path,"/dns-query"))) goto done;
     }
     if (!c->bootstrap_count) {
@@ -266,14 +266,15 @@ static void load_ai_routes(const char *hosts_path, struct host_table *hosts) {
     int n = snprintf(path, sizeof(path), "%s.dns-ai.json", hosts_path);
     if (n < 0 || (size_t)n >= sizeof(path)) return;
     size_t size;
-    char *text = m_read(path, 16384, &size);
+    char *text = m_read(path, DNS_AI_STATE_LIMIT, &size);
     J *state = text && !memchr(text, 0, size) ? m_json_parse(text) : NULL;
     free(text);
     for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
-        if (!(hosts->ai_profiles & (1U << i))) continue;
-        char key[] = {(char)('0' + i), 0};
+        if (!(hosts->ai_profiles & (UINT64_C(1) << i))) continue;
+        char key[12];
+        snprintf(key, sizeof(key), "%u", i);
         const char *endpoint = m_str(m_get(state, key), "url");
-        if (m_ai_url(endpoint)) hosts->ai_routes[i] = strdup(endpoint);
+        if (m_ai_route(endpoint, i)) hosts->ai_routes[i] = strdup(endpoint);
     }
     if (state) json_object_put(state);
 }
@@ -285,7 +286,7 @@ static int update_group_servers(struct configuration *c,const struct host_table 
         for (size_t i=0;i<hosts->meta_count && count<64;i++) {
             const struct host_meta *meta=&hosts->meta[i];
             const char *url = meta->kind == 'u' ? meta->value :
-                              meta->kind == 'a' ? hosts->ai_routes[*meta->value - '0'] : NULL;
+                              meta->kind == 'a' ? hosts->ai_routes[dns_ai_profile(meta->value)] : NULL;
             struct upstream parsed;
             if (!url || upstream_init(&parsed,url)) continue;
             char key[2048];
@@ -327,6 +328,12 @@ static void record_health(struct upstream_health *target,const struct upstream_h
     target->latency_ms=sample->latency_ms;
     target->checks++;
     target->failed=sample->failed;
+    target->timed_out=sample->timed_out;
+    target->certificate_error=sample->certificate_error;
+    target->timeouts+=sample->timed_out;
+    target->reused=sample->reused;
+    target->connected=sample->connected;
+    if (sample->connect_ms) target->connect_ms=sample->connect_ms;
     if (sample->failed) { target->failures++; target->last_failure=sample->last_failure; }
     else target->last_success=sample->last_success;
 }
@@ -661,11 +668,22 @@ static void append_server_health(struct json_object *servers,const char *url,con
     json_string(server,"state",!health->checks ? "unknown" : health->failed ? "down" : "up");
     json_number(server,"checks",health->checks);
     json_number(server,"failures",health->failures);
+    json_number(server,"successes",health->checks-health->failures);
+    json_number(server,"timeouts",health->timeouts);
+    json_number(server,"connect_ms",health->connect_ms);
+    json_object_object_add(server,"connected",json_object_new_boolean(health->connected &&
+        time(NULL)-health->checked<90));
+    json_object_object_add(server,"reused",json_object_new_boolean(health->reused));
+    json_object_object_add(server,"tls_verified",json_object_new_boolean(health->last_success!=0 && !health->certificate_error));
+    const char *protocol=!strncmp(url,"h3://",5) ? "doh3" : !strncmp(url,"https://",8) ? "doh" :
+                         !strncmp(url,"quic://",7) ? "doq" : "dot";
+    json_string(server,"transport",protocol);
     json_number(server,"latency_ms",health->latency_ms);
     json_timestamp(server,"checked",health->checked);
     json_timestamp(server,"last_success",health->last_success);
     json_timestamp(server,"last_failure",health->last_failure);
-    json_string(server,"last_error",health->failed ? "DNS exchange failed" : "");
+    json_string(server,"last_error",health->certificate_error ? "Ошибка сертификата TLS" :
+                health->timed_out ? "Тайм-аут DNS" : health->failed ? "Ошибка обмена DNS" : "");
     json_object_array_add(servers,server);
 }
 static void handle_control(int listener,struct configuration *c,struct configuration *inspector,struct host_table *hosts) {
@@ -745,11 +763,12 @@ static void handle_control(int listener,struct configuration *c,struct configura
     } else if (!strcmp(method,"GET") && !strcmp(target,"/ai-profiles")) {
         result=json_object_new_object();
         pthread_rwlock_rdlock(&hosts_lock);
-        unsigned profiles=hosts->local_disabled && !c->gateway_mode ? hosts->ai_profiles : 0;
+        uint64_t profiles=hosts->local_disabled && !c->gateway_mode ? hosts->ai_profiles : 0;
         json_number(result,"profiles",profiles);
         for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
-            if (!(profiles & (1U << i)) || !hosts->ai_routes[i]) continue;
-            char key[]={(char)('0'+i),0};
+            if (!(profiles & (UINT64_C(1) << i)) || !hosts->ai_routes[i]) continue;
+            char key[12];
+            snprintf(key, sizeof(key), "%u", i);
             json_string(result,key,hosts->ai_routes[i]);
         }
         pthread_rwlock_unlock(&hosts_lock);
@@ -996,7 +1015,7 @@ static void maintain_connections(struct configuration *config) {
             free(server);
             config->route_server = NULL;
         } else if (server->quic) {
-            doq_maintain(server);
+            quic_maintain(server);
         }
     }
     for (unsigned pool=0;pool<3;pool++) {
@@ -1005,7 +1024,7 @@ static void maintain_connections(struct configuration *config) {
         for (size_t i=0;i<count;i++) {
             if (list[i].last_used && now-list[i].last_used>(list[i].short_idle ? 12000U : 90000U))
                 upstream_disconnect(&list[i]);
-            else if (list[i].quic) doq_maintain(&list[i]);
+            else if (list[i].quic) quic_maintain(&list[i]);
         }
     }
 }

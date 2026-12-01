@@ -1,0 +1,247 @@
+{
+  "schema": 2,
+  "providers": [
+    {
+      "id": "comss",
+      "name": "Comss.one",
+      "website": "https://www.comss.ru/page.php?id=7315",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.comss.one/dns-query",
+          "status": "retired"
+        },
+        {
+          "protocol": "doq",
+          "url": "quic://dns.comss.one",
+          "status": "retired"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.comss.one",
+          "status": "retired"
+        },
+        {
+          "protocol": "doh",
+          "url": "https://router.comss.one/dns-query",
+          "status": "confirmed",
+          "services": [
+            "gemini"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dns-ai",
+      "name": "DNS-AI",
+      "website": "https://dns-ai.ru/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh3",
+          "url": "h3://dns.dns-ai.ru/dns-query",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "claude"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "doh",
+          "url": "https://dns.dns-ai.ru/dns-query",
+          "status": "unavailable"
+        },
+        {
+          "protocol": "doq",
+          "url": "quic://dns.dns-ai.ru:853",
+          "status": "experimental"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.dns-ai.ru",
+          "status": "experimental"
+        },
+        {
+          "protocol": "doh",
+          "url": "https://cf.dns-ai.ru/dns-query",
+          "status": "confirmed",
+          "services": [
+            "claude"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "geohide-eu",
+      "name": "GeoHide",
+      "website": "https://geohide.ru/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://eu.geohide.ru/dns-query",
+          "status": "experimental"
+        },
+        {
+          "protocol": "doh3",
+          "url": "h3://eu.geohide.ru/dns-query",
+          "status": "experimental",
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "doh3",
+          "url": "h3://dns.geohide.ru/dns-query",
+          "status": "experimental",
+          "local_transport_ok": true
+        }
+      ]
+    },
+    {
+      "id": "astracat",
+      "name": "AstraCat",
+      "website": "https://astracat.ru/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.astracat.ru/dns-query",
+          "status": "experimental"
+        }
+      ]
+    },
+    {
+      "id": "magicdns",
+      "name": "MagicDNS",
+      "website": "https://magicdns.ru/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.magicdns.ru/dns-query",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "claude"
+          ]
+        },
+        {
+          "protocol": "doh",
+          "url": "https://api.magicinfo.art/dns-query",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "claude"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dagami",
+      "name": "Dagami",
+      "website": "https://dagami.ru/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.dagami.ru/dns-query",
+          "status": "experimental"
+        },
+        {
+          "protocol": "doh",
+          "url": "https://luma.dagami.ru/dns-query",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "claude"
+          ]
+        },
+        {
+          "protocol": "doh",
+          "url": "https://doh.dagami.ru:2053/dns-query",
+          "status": "experimental"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.dagami.ru",
+          "status": "experimental"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://luma.dagami.ru",
+          "status": "experimental"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://doh.dagami.ru",
+          "status": "experimental"
+        }
+      ]
+    },
+    {
+      "id": "zapret",
+      "name": "Zapret DNS",
+      "website": "https://dns.zapret.moe/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.zapret.moe/dns-query",
+          "status": "confirmed",
+          "services": [
+            "chatgpt"
+          ],
+          "local_transport_ok": true
+        }
+      ]
+    },
+    {
+      "id": "wlrus",
+      "name": "WL DNS",
+      "website": "https://site.dns.wlrus.cfd/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.wlrus.cfd/dns-query",
+          "status": "experimental",
+          "local_transport_ok": true
+        }
+      ]
+    },
+    {
+      "id": "meoww",
+      "name": "Meoww DNS",
+      "website": "https://dns.meoww.cfd/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.meoww.cfd/dns-query",
+          "status": "experimental",
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "doh3",
+          "url": "h3://dns.meoww.cfd/dns-query",
+          "status": "experimental",
+          "local_transport_ok": true
+        }
+      ]
+    },
+    {
+      "id": "geodema",
+      "name": "Geodema DNS",
+      "website": "https://dns.geodema.love/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.geodema.love/dns-query",
+          "status": "unavailable"
+        }
+      ]
+    }
+  ]
+}

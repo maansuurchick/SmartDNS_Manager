@@ -2,7 +2,7 @@
 """Local-only build: no GitHub mutations or remote artifact uploads."""
 import argparse, hashlib, io, json, os, pathlib, shutil, subprocess, sys, tarfile, tempfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-VERSION='0.8.0'
+VERSION='0.9.0'
 DIST=ROOT/('dist-v'+VERSION); WORK=ROOT/'work'/'build'
 TARGETS={'keenetic':['arm64','mipsle','mips'],'openwrt':['arm64','armv7','mipsle','mips','amd64']}
 KEY = os.environ.get('SDM_RELEASE_SIGNING_KEY')
@@ -57,7 +57,7 @@ def verify_signature(path):
                        check=True, stdout=subprocess.DEVNULL)
 def source_paths():
     roots = ('core', 'manager', 'packaging', 'scripts', 'third_party', 'docs', 'screenshots')
-    files = ('README.md', 'CHANGELOG.md', 'LICENSE', 'Makefile', '.gitignore', '.gitattributes', 'install.sh')
+    files = ('README.md', 'CHANGELOG.md', 'LICENSE', 'Makefile', '.gitignore', '.gitattributes', 'install.sh', '.github/workflows/smartdns-catalog.yml')
     for path in (ROOT / name for name in files):
         if path.is_file() and not path.is_symlink():
             yield path
@@ -87,19 +87,19 @@ def package():
             files.append(('bin/smartdns-manager',(WORK/arch/'smartdns-core').read_bytes(),0o755))
             for name in ['smartdns-dns','smartdns-manager']:files.append((f'services/{name}',(ROOT/'packaging'/platform/name).read_bytes(),0o755))
             for name in ['install.sh','uninstall.sh']:files.append((name,(ROOT/'packaging'/name).read_bytes(),0o755))
-            files.extend([('seed/russiafancy.hosts',(ROOT/'packaging/seed/russiafancy.hosts').read_bytes(),0o644),('platform.txt',f'{platform} {arch}\n'.encode(),0o644),('LICENSE',(ROOT/'LICENSE').read_bytes(),0o644),('README.md',(ROOT/'README.md').read_bytes(),0o644)])
+            files.extend([('seed/russiafancy.hosts',(ROOT/'packaging/seed/russiafancy.hosts').read_bytes(),0o644),('platform.txt',f'{platform} {arch}\n'.encode(),0o644),('LICENSE',(ROOT/'LICENSE').read_bytes(),0o644),('README.md',(ROOT/'packaging/README.md').read_bytes(),0o644)])
             files.append(('version.txt',f'{VERSION}\n'.encode(),0o644))
             for p in (ROOT/'third_party/licenses').glob('*'):files.append(('licenses/'+p.name,p.read_bytes(),0o644))
             files.append(('certificates/roots.pem',(ROOT/'core/certs/roots.pem').read_bytes(),0o644))
             for p in (ROOT/'docs').iterdir():
-                if p.is_file() and p.name in {'C11_0.6.3.md','THIRD_PARTY_LICENSES.md','GATEWAY.md','INSTALL_KEENETIC.md','INSTALL_OPENWRT.md'}:files.append(('docs/'+p.name,p.read_bytes(),0o644))
+                if p.is_file() and p.name in {'THIRD_PARTY_LICENSES.md','INSTALL_KEENETIC.md' if platform=='keenetic' else 'INSTALL_OPENWRT.md'}:files.append(('docs/'+p.name,p.read_bytes(),0o644))
             sums={n:sha((WORK/arch/b).read_bytes() if isinstance(b,str) else b) for n,b,_ in files};files.append(('manifest.json',(json.dumps(sums,indent=2,sort_keys=True)+'\n').encode(),0o644))
             sums={n:sha((WORK/arch/b).read_bytes() if isinstance(b,str) else b) for n,b,_ in files};files.append(('SHA256SUMS',''.join(f'{sums[n]}  {n}\n' for n in sorted(sums)).encode(),0o644))
             path = DIST / f'smartdns-manager-v{VERSION}-{platform}-{arch}.tar.gz'
             archive(path,files)
             if KEY:
                 sign_archive(path)
-    archive(DIST/'smartdns-manager-v0.8.0-source.tar.gz',list(source_files()))
+    archive(DIST/f'smartdns-manager-v{VERSION}-source.tar.gz',list(source_files()))
     checksums()
 def checksums():
     sums={p.name:sha(p.read_bytes()) for p in sorted(DIST.glob('*.tar.gz'))}
@@ -108,7 +108,7 @@ def verify():
     recorded={line.split('  ',1)[1]:line.split('  ',1)[0] for line in (DIST/'SHA256SUMS').read_text().splitlines() if '  ' in line}
     for p in DIST.glob('*.tar.gz'):
         if recorded.get(p.name)!=sha(p.read_bytes()):raise RuntimeError(f'Outer SHA256 mismatch: {p.name}')
-    expected={f'smartdns-manager-v0.8.0-{p}-{a}.tar.gz':(p,a) for p,arches in TARGETS.items() for a in arches}
+    expected={f'smartdns-manager-v{VERSION}-{p}-{a}.tar.gz':(p,a) for p,arches in TARGETS.items() for a in arches}
     report=[]
     signed_for_runtime = []
     for name,(platform,arch) in expected.items():
@@ -132,7 +132,7 @@ def verify():
                 if arch=='mips' and b[5]!=2 or arch=='mipsle' and b[5]!=1:raise RuntimeError('Wrong endianness')
             if t.extractfile('platform.txt').read().decode().strip()!=f'{platform} {arch}':raise RuntimeError('Wrong platform')
             if t.extractfile('version.txt').read() != f'{VERSION}\n'.encode():raise RuntimeError('Wrong version')
-        report.append({'file':name,'sha256':sha(p.read_bytes()),'size':p.stat().st_size,'platform':platform,'architecture':arch,'status':'built; package verified; see docs/C11_0.6.3.md for execution coverage'})
+        report.append({'file':name,'sha256':sha(p.read_bytes()),'size':p.stat().st_size,'platform':platform,'architecture':arch,'status':'built; package verified; see docs/ENGINEERING.md for execution coverage'})
     if signed_for_runtime and sys.platform == 'linux':
         verifier = [WORK/'amd64/smartdns-core', 'verify-update-package']
         for path in signed_for_runtime:
@@ -145,13 +145,13 @@ def verify():
             if subprocess.run([*verifier, fixture]).returncode != 1:
                 raise ValueError('Runtime must reject a modified signed archive')
     (DIST/'build-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-    with tarfile.open(DIST/'smartdns-manager-v0.8.0-source.tar.gz','r:gz') as t:
+    with tarfile.open(DIST/f'smartdns-manager-v{VERSION}-source.tar.gz','r:gz') as t:
         for member in t.getmembers():
             if member.isfile():
                 if member.name.startswith('/') or '..' in pathlib.PurePosixPath(member.name).parts:raise RuntimeError('Unsafe source tar path')
                 p=ROOT/member.name
                 if not p.is_file() or sha(p.read_bytes())!=sha(t.extractfile(member).read()):raise RuntimeError(f'Source archive differs: {member.name}')
-    md=['# SmartDNS Manager 0.8.0', '',
+    md=[f'# SmartDNS Manager {VERSION}', '',
         'Пакеты содержат DNS и панель на C11, службы, установщики, начальный HOSTS и лицензионные уведомления.', '',
         '| Архив | МиБ | SHA-256 |','|---|---:|---|']
     md.extend(f"| [{r['file']}]({r['file']}) | {r['size']/1048576:.2f} | `{r['sha256']}` |" for r in report)

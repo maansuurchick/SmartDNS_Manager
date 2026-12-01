@@ -196,6 +196,7 @@ int upstream_init(struct upstream *s, const char *url) {
     if (!strncmp(url,"quic://",7)) { s->protocol=DNS_DOQ; authority=url+7; }
     else if (!strncmp(url,"tls://",6)) { s->protocol=DNS_DOT; authority=url+6; }
     else if (!strncmp(url,"https://",8)) { s->protocol=DNS_DOH; authority=url+8; }
+    else if (!strncmp(url,"h3://",5)) { s->protocol=DNS_DOH3; authority=url+5; }
     else return -1;
     if (strpbrk(authority,"# \t\r\n")) return -1;
     const char *path = strchr(authority,'/');
@@ -204,9 +205,15 @@ int upstream_init(struct upstream *s, const char *url) {
     if (length >= sizeof(address)) return -1;
     memcpy(address,authority,length); address[length]=0;
     if (strchr(address,'@')) return -1;
-    if (numeric_address(address,s->host,s->port,s->protocol==DNS_DOH ? "443" : "853")) return -1;
-    if (s->protocol==DNS_DOH) {
+    bool http = s->protocol==DNS_DOH || s->protocol==DNS_DOH3;
+    if (numeric_address(address,s->host,s->port,http ? "443" : "853")) return -1;
+    if (http) {
         if (!path || strlen(path)>=sizeof(s->path)) return -1;
+        if (s->protocol==DNS_DOH3) {
+            if (path[1]==0 || strchr(address,'?')) return -1;
+            for (const unsigned char *p=(const unsigned char *)path; *p; p++)
+                if (*p<=0x20 || *p>=0x7f) return -1;
+        }
         strcpy(s->path,path);
     } else if (path || strchr(authority,'?')) return -1;
     return 0;
@@ -214,7 +221,7 @@ int upstream_init(struct upstream *s, const char *url) {
 void upstream_disconnect(struct upstream *s) {
     if (s->tls) SSL_free(s->tls);
     if (s->fd>=0) close(s->fd);
-    if (s->quic) doq_close(s->quic);
+    if (s->quic) quic_close(s->quic);
     s->tls=NULL; s->fd=-1; s->quic=NULL;
 }
 void upstream_free(struct upstream *s) { upstream_disconnect(s); }
@@ -468,8 +475,14 @@ struct address_race {
 };
 static int exchange_address(struct upstream *s,const char *ip,const uint8_t *query,size_t length,
                             uint8_t *answer,size_t *answer_length,uint64_t deadline) {
-    if (s->protocol==DNS_DOQ) return doq_exchange(s,ip,query,length,answer,answer_length,deadline);
-    if (tls_connect(s,ip,deadline)) return -1;
+    if (s->protocol==DNS_DOQ || s->protocol==DNS_DOH3)
+        return quic_exchange(s,ip,query,length,answer,answer_length,deadline);
+    uint64_t start=dns_now_ms();
+    if (tls_connect(s,ip,deadline)) {
+        s->health.certificate_error|=s->tls && SSL_get_verify_result(s->tls)!=X509_V_OK;
+        return -1;
+    }
+    s->health.connect_ms=(unsigned)(dns_now_ms()-start);
     return s->protocol==DNS_DOT ? dot_exchange(s,query,length,answer,answer_length,deadline) :
                                  doh_exchange(s,query,length,answer,answer_length,deadline);
 }
@@ -540,12 +553,16 @@ done:
         if ((int)i==winner) {
             server->tls=attempt->connection.tls; server->fd=attempt->connection.fd;
             server->quic=attempt->connection.quic;
+            server->health.connect_ms=attempt->connection.health.connect_ms;
             memcpy(answer,attempt->answer,attempt->answer_size); *answer_size=attempt->answer_size;
             if (attempt->index) {
                 char preferred[INET6_ADDRSTRLEN]; strcpy(preferred,server->addresses[attempt->index]);
                 strcpy(server->addresses[attempt->index],server->addresses[0]); strcpy(server->addresses[0],preferred);
             }
-        } else upstream_disconnect(&attempt->connection);
+        } else {
+            server->health.certificate_error |= attempt->connection.health.certificate_error;
+            upstream_disconnect(&attempt->connection);
+        }
         if (attempt->cancel[0]>=0) close(attempt->cancel[0]);
         if (attempt->cancel[1]>=0) close(attempt->cancel[1]);
     }
@@ -562,11 +579,19 @@ int upstream_exchange(struct upstream *s,const struct bootstrap_servers *bootstr
     if (s->last_used && start-s->last_used>(s->short_idle ? 12000U : 90000U)) upstream_disconnect(s);
     bool persistent=s->tls || s->quic;
     int result=-1;
+    s->health.connect_ms=0;
+    s->health.reused=false;
+    s->health.certificate_error=false;
+    s->health.timed_out=false;
     if (persistent) {
-        if (s->protocol==DNS_DOQ) result=doq_exchange(s,s->addresses[0],query,length,answer,answer_length,deadline);
+        if (s->protocol==DNS_DOQ || s->protocol==DNS_DOH3)
+            result=quic_exchange(s,s->addresses[0],query,length,answer,answer_length,deadline);
         else if (s->protocol==DNS_DOT) result=dot_exchange(s,query,length,answer,answer_length,deadline);
         else result=doh_exchange(s,query,length,answer,answer_length,deadline);
-        if (!result && valid_response(query,length,answer,*answer_length)) goto done;
+        if (!result && valid_response(query,length,answer,*answer_length)) {
+            s->health.reused=s->health.connect_ms==0;
+            goto done;
+        }
         upstream_disconnect(s);
         result=-1;
     }
@@ -582,6 +607,7 @@ int upstream_exchange(struct upstream *s,const struct bootstrap_servers *bootstr
         if (attempt>deadline) attempt=deadline;
         result=race_families(s,v4,v6,query,length,answer,answer_length,attempt);
         if (!result) goto done;
+        s->health.timed_out |= dns_now_ms()>=attempt;
     }
     for (size_t i=0;i<s->address_count && dns_now_ms()<deadline;i++) {
         if (dual && (i==v4 || i==v6)) continue;
@@ -595,11 +621,16 @@ int upstream_exchange(struct upstream *s,const struct bootstrap_servers *bootstr
             }
             goto done;
         }
+        s->health.timed_out |= dns_now_ms()>=attempt;
         upstream_disconnect(s); result=-1;
     }
 done:
     s->last_used=dns_now_ms(); s->health.checked=time(NULL); s->health.checks++;
     s->health.failed=result!=0; s->health.latency_ms=s->last_used-start;
+    s->health.connected=s->tls || s->quic;
+    s->health.timed_out=result && (s->health.timed_out || s->last_used>=deadline) && !dns_cancelled();
+    s->health.certificate_error=result && s->health.certificate_error;
+    if (s->health.timed_out) s->health.timeouts++;
     if (result) { s->health.failures++; s->health.last_failure=s->health.checked; }
     else s->health.last_success=s->health.checked;
     return result;

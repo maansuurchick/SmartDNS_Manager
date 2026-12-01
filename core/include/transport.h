@@ -7,13 +7,15 @@
 #include <arpa/inet.h>
 
 struct upstream_health {
-    uint64_t checks, failures, latency_ms;
+    uint64_t checks, failures, latency_ms, timeouts;
+    unsigned connect_ms;
+    bool timed_out, reused, connected, certificate_error;
     time_t checked, last_success, last_failure;
     bool failed;
 };
 struct upstream {
     char url[2048], host[256], port[6], path[1536];
-    enum { DNS_DOQ, DNS_DOT, DNS_DOH } protocol;
+    enum { DNS_DOQ, DNS_DOT, DNS_DOH, DNS_DOH3 } protocol;
     SSL *tls;
     int fd;
     void *quic;
@@ -44,9 +46,9 @@ int bootstrap_exchange(const char *server, const uint8_t *query, size_t length,
                        uint8_t answer[DNS_MAX_PACKET], size_t *answer_length);
 int bootstrap_exchange_udp(const char *server, const uint8_t *query, size_t length,
                        uint8_t answer[DNS_MAX_PACKET], size_t *answer_length);
-int doq_exchange(struct upstream *server, const char *ip,
+int quic_exchange(struct upstream *server, const char *ip,
                  const uint8_t *query, size_t length,
                  uint8_t *answer, size_t *answer_length, uint64_t deadline);
-void doq_close(void *state);
-void doq_maintain(struct upstream *server);
+void quic_close(void *state);
+void quic_maintain(struct upstream *server);
 #endif

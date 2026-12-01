@@ -343,7 +343,7 @@ int m_source_url(const char *url, struct upstream *u) {
 static int https_request(struct manager *m, const char *url, const char *pinned,
                          bool allow, J *previous, bool force,
                          struct buffer *body, J **metadata, int *status,
-                         unsigned redirects) {
+                         unsigned redirects, uint64_t end, size_t limit) {
   if (redirects > 4 || strncmp(url, "https://", 8) || strchr(url, '@') ||
       strchr(url, '#') || strpbrk(url, "\r\n\t "))
     return m_error(m, "Нужен корректный HTTPS URL");
@@ -354,7 +354,6 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
     upstream_free(&u);
     return m_error(m, "Для источника разрешён порт 443");
   }
-  uint64_t end = dns_now_ms() + 30000;
   int fd = -1;
   SSL *ssl = tls_open(m, u.host, u.port, pinned, allow, &fd, end, NULL);
   if (!ssl) {
@@ -381,7 +380,7 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
   m_buffer(&request, "\r\n", 2);
   J *meta = NULL;
   int result = io(fd, ssl, request.data, request.size, true, end) ||
-               http_receive(fd, ssl, end, body, &meta, status, 8U << 20, false);
+               http_receive(fd, ssl, end, body, &meta, status, limit, false);
   free(request.data);
   SSL_free(ssl);
   close(fd);
@@ -397,7 +396,7 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
     memset(body, 0, sizeof(*body));
     upstream_free(&u);
     return https_request(m, next, pinned, allow, previous, force, body,
-                         metadata, status, redirects + 1);
+                         metadata, status, redirects + 1, end, limit);
   }
   upstream_free(&u);
   if (result) {
@@ -414,7 +413,7 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
 int m_https(struct manager *m, const char *url, const char *pinned, bool allow,
             struct buffer *body, int *status) {
   return https_request(m, url, pinned, allow, NULL, true, body, NULL, status,
-                       0);
+                       0, dns_now_ms() + 30000, 8U << 20);
 }
 int m_https_probe(struct manager *m, const char *url, const char *ip,
                   uint64_t end, struct buffer *body, int *status,
@@ -447,11 +446,16 @@ int m_https_probe(struct manager *m, const char *url, const char *ip,
   upstream_free(&server);
   return failed ? -1 : 0;
 }
+int m_fetch_dns_list(struct manager *m, const char *url, J *previous, bool force,
+                     struct buffer *body, J **metadata, int *status) {
+  return https_request(m, url, NULL, false, previous, force, body, metadata,
+                       status, 0, dns_now_ms() + 6000, 48U << 10);
+}
 int m_fetch(struct manager *m, const char *url, J *previous, bool force,
             struct buffer *body, J **metadata) {
   int code = 0;
   if (https_request(m, url, NULL, false, previous, force, body, metadata, &code,
-                    0))
+                    0, dns_now_ms() + 30000, 8U << 20))
     return -1;
   if (code == 304) {
     json_object_put(*metadata);

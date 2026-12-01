@@ -1,0 +1,12 @@
+https://router.comss.one/dns-query
+https://cf.dns-ai.ru/dns-query
+https://dns.magicdns.ru/dns-query
+https://api.magicinfo.art/dns-query
+https://luma.dagami.ru/dns-query
+https://dns.zapret.moe/dns-query
+https://dns.wlrus.cfd/dns-query
+https://dns.meoww.cfd/dns-query
+h3://dns.dns-ai.ru/dns-query
+h3://eu.geohide.ru/dns-query
+h3://dns.geohide.ru/dns-query
+h3://dns.meoww.cfd/dns-query

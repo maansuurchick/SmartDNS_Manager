@@ -2,7 +2,7 @@
 """Build a complete offline kit from verified local release packages."""
 import argparse,hashlib,pathlib,shutil,zipfile,json,tarfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-VERSION='0.8.0'
+VERSION='0.9.0'
 parser=argparse.ArgumentParser()
 parser.add_argument('--dist',type=pathlib.Path,default=ROOT/f'dist-v{VERSION}')
 parser.add_argument('--output-dir',type=pathlib.Path,default=ROOT.parent/f'SmartDNS-Manager-v{VERSION}-offline')
@@ -10,7 +10,10 @@ args=parser.parse_args()
 DIST=args.dist.resolve()
 OUT=args.output_dir.resolve()
 OUT.mkdir(parents=True,exist_ok=True)
-for folder in ['packages']: (OUT/folder).mkdir(exist_ok=True)
+for folder in ('packages','docs'): (OUT/folder).mkdir(exist_ok=True)
+shutil.copyfile(ROOT/'README.md',OUT/'README.md')
+for name in ('SMART_DNS.md','GATEWAY.md','INSTALL_KEENETIC.md','INSTALL_OPENWRT.md','THIRD_PARTY_LICENSES.md'):
+ shutil.copyfile(ROOT/'docs'/name,OUT/'docs'/name)
 for p in DIST.glob(f'smartdns-manager-v{VERSION}-*.tar.gz'):
  if p.name.endswith('-source.tar.gz'): continue
  with tarfile.open(p) as t:
@@ -19,7 +22,7 @@ for p in DIST.glob(f'smartdns-manager-v{VERSION}-*.tar.gz'):
  shutil.copyfile(p,OUT/'packages'/p.name)
 assert len(list((OUT/'packages').glob('*.tar.gz')))==8
 shutil.copyfile(ROOT/'packaging/install-local.sh',OUT/'install-local.sh')
-text='''SmartDNS Manager 0.8.0 — автономный установщик
+text='''SmartDNS Manager 0.9.0 — автономный установщик
 
 1. Распакуйте ZIP на компьютере. Передайте ВСЮ папку в /tmp/smartdns-kit на роутере.
 2. Подключитесь по root SSH, выполните:

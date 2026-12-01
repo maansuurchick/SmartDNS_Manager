@@ -42,14 +42,16 @@ def build(architecture, dependency_root):
         "-DCMAKE_EXE_LINKER_FLAGS=-static -Wl,--gc-sections -s",
     ], env=env, check=True)
     subprocess.run(["cmake", "--build", str(build_dir), "-j", "8"], env=env, check=True)
-    shutil.copyfile(build_dir / "smartdns-core", output / "smartdns-core")
+    binary = output / "smartdns-core"
+    temporary = output / "smartdns-core.tmp"
+    shutil.copyfile(build_dir / "smartdns-core", temporary)
+    temporary.chmod(0o755)
+    temporary.replace(binary)
     shutil.copyfile(build_dir / "test_telemetry_memory", output / "test_telemetry_memory")
     (output / "test_telemetry_memory").chmod(0o755)
     for check in ("test_dns_restore","test_install_flow","test_ai_dns"):
         shutil.copyfile(build_dir / check,output / check)
         (output / check).chmod(0o755)
-    binary = output / "smartdns-core"
-    binary.chmod(0o755)
     print(f"{architecture}: static C11 core ready", flush=True)
 
 if __name__ == "__main__":

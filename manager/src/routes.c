@@ -337,6 +337,9 @@ static J *engine_action(struct manager *m, J *a) {
 }
 static J *action(struct manager *m, J *a) {
   const char *name = m_str(a, "action");
+  if (!strcmp(name, "dns-catalog-refresh")) return m_ai_catalog_status(m, true);
+  if (!strcmp(name, "dns-subscription-refresh"))
+    return m_dns_subscription_status(m, m_str(a, "id"), true);
   if (!strcmp(name, "preview") || !strcmp(name, "apply") ||
       !strcmp(name, "update")) {
     if (!strcmp(name, "update") &&
@@ -586,7 +589,9 @@ void m_route(struct manager *m, const char *method, const char *target,
        (!strcmp(method, "GET") &&
         (!strncmp(target, "/api/records", 12) ||
          !strncmp(target, "/api/imported-groups", 20) ||
-         !strncmp(target, "/api/export", 11))))) {
+         !strncmp(target, "/api/export", 11) ||
+         !strncmp(target, "/api/dns-catalog", 16) ||
+         !strncmp(target, "/api/dns-subscriptions", 22))))) {
     if (m_remote_task(m, method, target, body, r))
       reply(m, r, NULL, true);
     return;
@@ -626,7 +631,13 @@ void m_route(struct manager *m, const char *method, const char *target,
     data = m_copy(m->config);
   else if (!strcmp(method, "GET") && !strcmp(path, "/api/ai-dns"))
     data = m_ai_status(m);
-  else if (!strcmp(method, "PUT") && !strcmp(path, "/api/config")) {
+  else if (!strcmp(method, "GET") && !strcmp(path, "/api/dns-catalog"))
+    data = m_ai_catalog_status(m, false);
+  else if (!strcmp(method, "GET") && !strcmp(path, "/api/dns-subscriptions")) {
+    char id[49];
+    m_query_parameter(target, "id", id, sizeof(id));
+    data = m_dns_subscription_status(m, id, false);
+  } else if (!strcmp(method, "PUT") && !strcmp(path, "/api/config")) {
     char file[4096];
     m_path(m, file, "config.json");
     failed = m_validate(m, input) || m_json_save(file, input);

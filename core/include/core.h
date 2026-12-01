@@ -7,7 +7,10 @@
 
 #define DNS_MAX_PACKET 65535
 #define DNS_MAX_NAME 254
-#define DNS_AI_PROFILE_COUNT 8
+#define DNS_AI_SERVICE_MASK 7U
+#define DNS_AI_PROFILE_COUNT 40U
+#define DNS_AI_STATE_LIMIT (384U << 10)
+unsigned dns_ai_profile(const char *text);
 
 struct dns_question {
     char name[DNS_MAX_NAME];
@@ -44,7 +47,7 @@ struct host_table {
     size_t meta_count;
     char *text;
     bool local_disabled;
-    unsigned ai_profiles;
+    uint64_t ai_profiles;
     char *ai_routes[DNS_AI_PROFILE_COUNT];
 };
 int hosts_load(const char *path, struct host_table *out, char *error, size_t capacity);
