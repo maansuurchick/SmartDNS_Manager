@@ -1,6 +1,6 @@
 # SmartDNS Manager
 
-**0.9.0 — DNS, менеджер и сервер веб-панели на C11.** Самостоятельный пакет для **Keenetic / Netcraze с Entware** и **OpenWrt**.
+**0.9.1 — DNS, менеджер и сервер веб-панели на C11.** Самостоятельный пакет для **Keenetic / Netcraze с Entware** и **OpenWrt**.
 
 Один статический исполняемый файл, две независимые службы. Остановка панели не останавливает DNS. Обработка подписок, диагностика, экспорт и другие тяжёлые операции выполняются отдельными короткими процессами того же файла. После завершения операции их память возвращается системе.
 
@@ -85,7 +85,7 @@ OpenWrt:
 
 ## Автономная установка
 
-Скачайте [автономный ZIP 0.9.0](https://github.com/shurshick/SmartDNS_Manager/releases/download/v0.9.0/SmartDNS-Manager-v0.9.0-offline.zip), распакуйте и передайте всю папку на роутер, например в `/tmp/smartdns-kit`.
+Скачайте [автономный ZIP 0.9.1](https://github.com/shurshick/SmartDNS_Manager/releases/download/v0.9.1/SmartDNS-Manager-v0.9.1-offline.zip), распакуйте и передайте всю папку на роутер, например в `/tmp/smartdns-kit`.
 
 ```sh
 cd /tmp/smartdns-kit
@@ -127,7 +127,7 @@ quic://doq.ffmuc.net
 
 Флажок **«Умный DNS-AI»** поручает менеджеру подбор одного сервера по DoH3, DoH, DoQ или DoT для всех распознанных в группе сервисов ChatGPT, Claude и Gemini. Сохраните группу, дождитесь статуса «Сервер подобран» и примените изменения. Фоновая проверка идёт с роутера и учитывает DNS, TLS и ответы контрольных HTTPS-страниц. Менеджер повторяет проверку при сбое и сохраняет последний маршрут, если замены нет. Можно ограничить подбор одним транспортом. При отказе менеджер сначала проверит другие доступные транспорты того же поставщика. Адрес ручного DNS вернётся в форму после снятия флажка.
 
-В разделе **«Группы правил → Готовые группы»** доступны ChatGPT, Claude и Gemini. Шаблоны заполняют домены веб-версий, приложений и API и включают DNS-AI в форме. В них входят адреса Codex, Claude Desktop и Claude Code, Gemini Code Assist и Antigravity для личных и корпоративных аккаунтов. Список можно дополнить до сохранения. Точные правила и маски, уже закреплённые за другой группой, остаются в ней. Общие адреса входа и хранилищ продолжают использовать общий DNS, если для них нет отдельных правил. [ChatGPT и Codex](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps), [Claude Desktop](https://code.claude.com/docs/en/desktop#network-access-requirements), [Gemini API](https://ai.google.dev/api/rest), [Gemini Code Assist](https://docs.cloud.google.com/gemini/docs/codeassist/set-up-gemini#configure_the_firewall_for_api_traffic_between_your_ide_and_google), [Antigravity](https://docs.cloud.google.com/docs/security/compliance/deploy-antigravity-us-public-sector#disable-optional-apis), [Antigravity Enterprise](https://antigravity.google/docs/enterprise#network-allowlists-and-mtls-endpoints).
+В разделе **«Группы правил → Готовые группы»** доступны ChatGPT, Claude и Gemini. Шаблоны содержат домены веб-версий, приложений, WebSocket и API. В них входят Codex, Claude Desktop и Claude Code, Gemini Code Assist и Antigravity. Нажмите на название шаблона, чтобы создать группу или дополнить её текущий список. Перед сохранением список можно отредактировать. Назначения в других группах сохраняются. У ChatGPT и Gemini есть точные правила для общих узлов входа, например `challenges.cloudflare.com` и `accounts.google.com`. Через DNS группы будут идти все запросы к этим именам. [ChatGPT и Codex](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps), [Claude Desktop](https://code.claude.com/docs/en/desktop#network-access-requirements), [Claude Code](https://code.claude.com/docs/en/network-config#network-access-requirements), [Gemini Code Assist](https://docs.cloud.google.com/gemini/docs/codeassist/set-up-gemini#configure_the_firewall_for_api_traffic_between_your_ide_and_google), [Antigravity](https://docs.cloud.google.com/docs/security/compliance/deploy-antigravity-us-public-sector#disable-optional-apis), [Antigravity Enterprise](https://antigravity.google/docs/enterprise#network-allowlists-and-mtls-endpoints).
 
 В **«DNS-серверы → Каталог Smart DNS»** доступны фильтры по поставщику, протоколу, доступности, геообходу и источнику. Каталог проверяется каждые шесть часов и вручную. В этот же раздел можно добавить внешний TXT или JSON по HTTPS, проверить его и выбрать адрес для профиля. [Форматы, диагностика и постоянные ссылки на списки](docs/SMART_DNS.md).
 
