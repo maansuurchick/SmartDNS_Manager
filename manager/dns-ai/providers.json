@@ -28,7 +28,8 @@
           "status": "confirmed",
           "services": [
             "gemini"
-          ]
+          ],
+          "reachability": "reachable"
         }
       ]
     },
@@ -46,22 +47,26 @@
             "chatgpt",
             "claude"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",
           "url": "https://dns.dns-ai.ru/dns-query",
-          "status": "unavailable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         },
         {
           "protocol": "doq",
           "url": "quic://dns.dns-ai.ru:853",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
           "url": "tls://dns.dns-ai.ru",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",
@@ -69,7 +74,8 @@
           "status": "confirmed",
           "services": [
             "claude"
-          ]
+          ],
+          "reachability": "reachable"
         }
       ]
     },
@@ -82,19 +88,22 @@
         {
           "protocol": "doh",
           "url": "https://eu.geohide.ru/dns-query",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "doh3",
           "url": "h3://eu.geohide.ru/dns-query",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "doh3",
           "url": "h3://dns.geohide.ru/dns-query",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -107,7 +116,8 @@
         {
           "protocol": "doh",
           "url": "https://dns.astracat.ru/dns-query",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "unreachable"
         }
       ]
     },
@@ -124,7 +134,8 @@
           "services": [
             "chatgpt",
             "claude"
-          ]
+          ],
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",
@@ -133,7 +144,8 @@
           "services": [
             "chatgpt",
             "claude"
-          ]
+          ],
+          "reachability": "reachable"
         }
       ]
     },
@@ -146,7 +158,8 @@
         {
           "protocol": "doh",
           "url": "https://dns.dagami.ru/dns-query",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",
@@ -155,27 +168,32 @@
           "services": [
             "chatgpt",
             "claude"
-          ]
+          ],
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",
           "url": "https://doh.dagami.ru:2053/dns-query",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
           "url": "tls://dns.dagami.ru",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
           "url": "tls://luma.dagami.ru",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
           "url": "tls://doh.dagami.ru",
-          "status": "experimental"
+          "status": "experimental",
+          "reachability": "reachable"
         }
       ]
     },
@@ -192,7 +210,8 @@
           "services": [
             "chatgpt"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -206,7 +225,8 @@
           "protocol": "doh",
           "url": "https://dns.wlrus.cfd/dns-query",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -220,13 +240,15 @@
           "protocol": "doh",
           "url": "https://dns.meoww.cfd/dns-query",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "unreachable"
         },
         {
           "protocol": "doh3",
           "url": "h3://dns.meoww.cfd/dns-query",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -239,7 +261,8 @@
         {
           "protocol": "doh",
           "url": "https://dns.geodema.love/dns-query",
-          "status": "unavailable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         }
       ]
     }

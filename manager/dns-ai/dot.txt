@@ -1,0 +1,4 @@
+tls://dns.dns-ai.ru
+tls://dns.dagami.ru
+tls://luma.dagami.ru
+tls://doh.dagami.ru
