@@ -624,26 +624,32 @@ int m_verify(struct manager *m, const char *override) {
   if (!answer)
     return -1;
   uint64_t end = dns_now_ms() + 7000;
-  int result = -1;
+  const char *status[2];
   do {
     bool success = true;
     for (unsigned tcp = 0; tcp < 2; tcp++) {
       size_t n = 0;
       if (m_dns(override ? override : m->address, marker, 1, tcp != 0, answer,
-                &n) ||
-          dns_u16(answer + 6) != 1 || n < 4 ||
-          memcmp(answer + n - 4, "\1\0\0\1", 4))
+                &n)) {
+        status[tcp] = "нет корректного ответа";
         success = false;
+      } else if (n < 12 || (dns_u16(answer + 2) & 15) ||
+                 dns_u16(answer + 6) != 1 || memcmp(answer + n - 4, "\1\0\0\1", 4)) {
+        status[tcp] = "другой DNS-ответ";
+        success = false;
+      } else
+        status[tcp] = "подтверждён";
     }
     if (success) {
-      result = 0;
-      break;
+      free(answer);
+      return 0;
     }
     struct timespec delay = {0, 100000000};
     nanosleep(&delay, NULL);
   } while (dns_now_ms() < end);
   free(answer);
-  return result ? m_error(m, "Новый HOSTS не подтверждён через UDP и TCP") : 0;
+  return m_error(m, "Не подтверждён активный HOSTS на %s. UDP — %s. TCP — %s.",
+                 override ? override : m->address, status[0], status[1]);
 }
 int m_reload(struct manager *m) {
   J *v = m_ipc(m, "POST", "/reload", NULL);

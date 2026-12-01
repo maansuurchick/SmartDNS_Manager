@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Black-box verification of the C11 panel, rules, snapshots and independent DNS."""
 import argparse,base64,concurrent.futures,copy,gzip,hashlib,io,json,os,pathlib,re,shlex,socket,struct,subprocess,tarfile,tempfile,time,urllib.error,urllib.request
+from datetime import datetime
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 VERSION=re.search(r'project\(smartdns_core VERSION ([0-9.]+)',(ROOT/'core/CMakeLists.txt').read_text()).group(1)
 p=argparse.ArgumentParser();p.add_argument('--binary',default='work/build/amd64/smartdns-core');a=p.parse_args();BINARY=str((ROOT/a.binary).resolve());ENV=os.environ.copy();OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -17,6 +18,8 @@ def query(address,name,kind=1):
  q=struct.pack('!6H',123,0x100,1,0,0,0)+b''.join(bytes([len(x)])+x.encode() for x in name.split('.'))+b'\0'+struct.pack('!HH',kind,1)
  with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:s.settimeout(3);s.sendto(q,address);r=s.recv(65535)
  return r
+def utc(value):
+ return datetime.strptime(value,'%Y-%m-%dT%H:%M:%SZ')
 with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
  d=pathlib.Path(directory);data=d/'data';conf=d/'dns.conf';pid=d/'dns.pid';init=d/'service';dns_port,web_port=port(),port();base=f'http://127.0.0.1:{web_port}'
  subprocess.run([BINARY,'init','--data',str(data)],env=ENV,check=True)
@@ -50,6 +53,8 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,removal,'POST',confirmed,expected=403,headers={**trusted,'Sec-Fetch-Site':'cross-site'})
   request(base,removal,'POST',confirmed,expected=409,headers=trusted)
   cfg=request(base,'/api/config');original=copy.deepcopy(cfg)
+  assert [(s['id'],s['name']) for s in cfg['sources']]==[
+   ('russiafancy','RussiaFancyLists Smart'),('astracat','AstraCat')]
   assert cfg['query_log_enabled'] is False
   assert cfg['hosts_enabled'] is False and not any(s['enabled'] for s in cfg['sources'])
   active=(data/'active.hosts').read_text()
@@ -66,6 +71,26 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   cfg['sources'].append(dict(id='localtest',name='Local source',description='',url='local:localtest',format='hosts',enabled=True,priority=10,interval_hours=6,import_groups=True))
   cfg['hosts_enabled']=True;cfg['manual']['MANUAL.TEST']=['8.8.8.8'];request(base,'/api/config','PUT',cfg)
   request(base,'/api/action','POST',{'action':'update','id':'localtest','force':True})
+  checked=request(base,'/api/status')['state']['sources']['localtest']
+  success=utc(checked['success'])
+  assert (utc(checked['next'])-success).total_seconds()==6*3600
+  for interval in (10,30,60,120,180,360,720,1440):
+   candidate=copy.deepcopy(cfg);candidate['interval_minutes']=interval
+   candidate['sources'][-1].pop('interval_hours')
+   candidate['sources'][-1]['interval_minutes']=1440
+   request(base,'/api/config','PUT',candidate)
+   rescheduled=request(base,'/api/status')
+   assert rescheduled['state']['sources']['localtest']['next']==rescheduled['next_update']
+   delay=(utc(rescheduled['next_update'])-success).total_seconds()
+   assert delay==interval*60,(interval,delay)
+  candidate['interval_hours']=6;candidate.pop('interval_minutes')
+  candidate['sources'][-1]['interval_minutes']=30
+  request(base,'/api/config','PUT',candidate)
+  next_check=request(base,'/api/status')['next_update']
+  assert (utc(next_check)-success).total_seconds()==1800
+  candidate['sources'][-1]['interval_minutes']=5
+  request(base,'/api/config','PUT',candidate,expected=400)
+  request(base,'/api/config','PUT',cfg)
   records=request(base,'/api/records');assert records['total']==4,records
   groups=request(base,'/api/imported-groups');assert sorted(g['name'] for g in groups)==['Games','Сервисы'],groups
   gid='auto:'+hashlib.sha256(b'localtest\0games').hexdigest()[:32];assert next(g for g in groups if g['name']=='Games')['id']==gid

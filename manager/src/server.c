@@ -245,28 +245,6 @@ static void *http_worker(void *context) {
   }
   return NULL;
 }
-static time_t parse_time(const char *text) {
-  struct tm t = {0};
-  int y, mo, d, h, mi, s;
-  if (sscanf(text, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) != 6)
-    return 0;
-  t.tm_year = y - 1900;
-  t.tm_mon = mo - 1;
-  t.tm_mday = d;
-  t.tm_hour = h;
-  t.tm_min = mi;
-  t.tm_sec =
-      s; /* UTC; civil conversion does not depend on router's local timezone. */
-  int year = y - (mo <= 2);
-  int era = (year >= 0 ? year : year - 399) / 400;
-  unsigned yoe = (unsigned)(year - era * 400);
-  unsigned mp = (unsigned)(mo + (mo > 2 ? -3 : 9));
-  unsigned days = (153 * mp + 2) / 5 + (unsigned)d - 1;
-  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + days;
-  (void)t;
-  return (time_t)((int64_t)(era * 146097 + (int)doe - 719468) * 86400 +
-                  h * 3600 + mi * 60 + s);
-}
 static void *scheduler(void *context) {
   struct manager *m = context;
   uint64_t next = 0;
@@ -282,8 +260,7 @@ static void *scheduler(void *context) {
           J *source = json_object_array_get_idx(sources, i),
             *st = m_get(m_get(m->state, "sources"), m_str(source, "id"));
           if (m_bool(source, "enabled") &&
-              (strcmp(m_str(source, "url"), m_str(st, "url")) ||
-               parse_time(m_str(st, "next")) <= time(NULL))) {
+              m_next_source_check(m->config, source, st) <= time(NULL)) {
             m_update(m, false, m_str(source, "id"), false);
             updated = true;
           }

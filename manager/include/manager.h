@@ -78,6 +78,8 @@ J *m_resources(void);
 J *m_router_resources(void);
 J *m_default(void);
 int m_validate(struct manager *, J *);
+int m_interval_minutes(J *settings);
+time_t m_next_source_check(J *config, J *source, J *state);
 J *m_parse_hosts(struct manager *, const char *, size_t, bool, const char *,
                  J **);
 int m_preview(struct manager *, struct preview *);

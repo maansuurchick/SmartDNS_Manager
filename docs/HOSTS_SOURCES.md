@@ -1,18 +1,15 @@
 # Источники HOSTS
 
-Проверка структуры репозиториев выполнена 10 ноября 2026. Прямые URL проходят отдельный live-аудит в `tests/sources_test.go`; результаты отражены в `TEST_REPORT.md`.
-
 | Каталог | URL | По умолчанию | Условия |
 |---|---|---|---|
-| RussiaFancyLists Smart | https://raw.githubusercontent.com/Noktomezo/RussiaFancyLists/main/lists/hosts/smart-no-crutch.hosts | Включён | MIT |
-| GeoHide, нормализованный вариант RussiaFancyLists | https://raw.githubusercontent.com/Noktomezo/RussiaFancyLists/main/lists/hosts/geohide-no-crutch.hosts | Выключен | MIT RussiaFancyLists |
-| ImMALWARE | https://raw.githubusercontent.com/ImMALWARE/dns.malw.link/master/hosts | Выключен | MIT |
+| RussiaFancyLists Smart | https://raw.githubusercontent.com/Noktomezo/RussiaFancyLists/main/lists/hosts/smart-no-crutch.hosts | Выключен | MIT |
+| AstraCat | https://raw.githubusercontent.com/ASTRACAT2022/host-DNS/main/base_hosts.txt | Выключен | Условия поставщика |
 
 `smart.hosts` и `combined.hosts` находятся в том же каталоге RussiaFancyLists. Они также содержат дополнительные системные «костыли»; для Smart DNS предпочтителен `smart-no-crutch.hosts`. Combined смешивает больше наборов; включать его вместе с другим провайдером без понимания приоритетов не стоит. Их можно добавить как пользовательский HTTPS URL.
 
-В [Internet-Helper/GeoHideDNS](https://github.com/Internet-Helper/GeoHideDNS) найдены `hosts/hosts`, `hosts/eu/hosts`, `hosts/us/hosts`; README содержит отметку о разработке. Файла LICENSE на проверенном снимке нет. Поэтому оригинальные GeoHide-данные не включены в установочные архивы, а каталог предлагает лицензированный HOSTS-вариант RussiaFancyLists. Пользователь может самостоятельно добавить оригинальный URL, например `https://raw.githubusercontent.com/Internet-Helper/GeoHideDNS/main/hosts/eu/hosts`, учитывая условия оператора.
+AstraCat загружается из репозитория оператора по запросу пользователя или по расписанию после включения подписки. При одновременном включении двух источников RussiaFancyLists Smart имеет более высокий приоритет. Выбрать AstraCat для отдельного домена можно в «DNS-записи». [Файл поставщика](https://github.com/ASTRACAT2022/host-DNS/blob/main/base_hosts.txt)
 
-У ImMALWARE актуальная ветка **master**, не main. Исходный HOSTS включает системные записи и блокировочные адреса 0.0.0.0. Системные localhost-записи пропускаются; специальные IP по умолчанию исключаются из автоматических прокси-правил. Включение `allow_special` разрешает их явно. Неверный IP или домен отклоняет файл целиком.
+Системные localhost-записи пропускаются. Для специальных IP нужно явно включить `allow_special`. Неверный IP или домен отклоняет файл целиком.
 
 Кэш привязан одновременно к URL источника и SHA-256. После изменения URL старые данные не используются для нового адреса. Сетевой сбой сохраняет последнюю рабочую версию того же URL.
 

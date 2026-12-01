@@ -160,6 +160,10 @@ def measure(binary, queries, directory):
             settings = data / "config.json"
             settings_json = json.loads((ROOT / "manager/default.json").read_text(encoding="utf-8"))
             settings_json.update(auto_update=False, hosts_enabled=True, query_log_enabled=True)
+            # Use a schedule format accepted by both the baseline and the candidate.
+            for settings_item in (settings_json, *settings_json["sources"]):
+                settings_item.pop("interval_minutes", None)
+                settings_item["interval_hours"] = 6
             settings_json["sources"][0]["enabled"] = True
             settings.write_text(json.dumps(settings_json))
             subprocess.run(

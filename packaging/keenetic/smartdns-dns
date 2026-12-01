@@ -2,6 +2,7 @@
 # SmartDNS Manager: PID-scoped service; never match the installer CLI or the web role.
 PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PID=/opt/var/run/smartdns-dns.pid
+LOG=/opt/var/log/smartdns-dns.log
 alive() {
  [ -f "$PID" ] || return 1
  read -r pid < "$PID"
@@ -13,12 +14,15 @@ alive() {
 start() {
  alive && return 0
  mkdir -p /opt/var/run /opt/var/log
- (trap '' HUP; exec /opt/sbin/smartdns-manager dns -c /opt/etc/smartdns.conf) > /opt/var/log/smartdns-dns.log 2>&1 < /dev/null &
+ if [ -s "$LOG" ]; then
+  mv -f "$LOG" "$LOG.previous" || echo 'Cannot rotate the SmartDNS log; appending' >&2
+ fi
+ (trap '' HUP; exec /opt/sbin/smartdns-manager dns -c /opt/etc/smartdns.conf) >> "$LOG" 2>&1 < /dev/null &
  echo $! > "$PID"
  sleep 1
  if alive; then return 0; fi
  echo "SmartDNS service failed to start; recent log:" >&2
- tail -n 20 /opt/var/log/smartdns-dns.log >&2
+ tail -n 20 "$LOG" >&2
  return 1
 }
 stop() {

@@ -10,7 +10,7 @@
 | musl | из Zig 0.12.1 | MIT, https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT |
 | Компоненты Zig | 0.12.1 | MIT, https://github.com/ziglang/zig/tree/0.12.1 |
 | Mozilla CA bundle | 2026-11-05 | MPL-2.0, https://curl.se/docs/caextract.html |
-| RussiaFancyLists и ImMALWARE | начальный снимок / каталог | MIT, уведомления поставщиков |
+| RussiaFancyLists | начальный снимок и каталог HOSTS | MIT, уведомление поставщика |
 | Оформление веб-интерфейса | ранее использованные элементы | MIT, сохранённое уведомление keenetic-doq-web-MIT.txt |
 
 OpenSSL, ngtcp2, json-c и musl статически включены в исполняемый файл. Код примера ngtcp2 сохраняет отдельное MIT-уведомление. Исправление json-c f291fa81c6f21d925ea771a8cca597f5886309cc применено из официального проекта; его файл и исходные архивы проверяются по закреплённым SHA-256.

@@ -19,17 +19,39 @@ J *m_default(void) {
   free(s);
   return v;
 }
-static bool interval(int64_t n) {
-  return n == 3 || n == 6 || n == 12 || n == 24;
+int m_interval_minutes(J *settings) {
+  J *value = NULL;
+  if (!settings || !json_object_is_type(settings, json_type_object))
+    return 0;
+  if (!json_object_object_get_ex(settings, "interval_minutes", &value)) {
+    int64_t hours = m_int(settings, "interval_hours");
+    return hours == 3 || hours == 6 || hours == 12 || hours == 24
+               ? (int)hours * 60 : 0;
+  }
+  if (!json_object_is_type(value, json_type_int))
+    return 0;
+  switch (json_object_get_int64(value)) {
+  case 10:
+  case 30:
+  case 60:
+  case 120:
+  case 180:
+  case 360:
+  case 720:
+  case 1440:
+    return json_object_get_int(value);
+  default:
+    return 0;
+  }
 }
 int m_validate(struct manager *m, J *c) {
   if (!c || !json_object_is_type(c, json_type_object) ||
       m_int(c, "schema") != 1)
     return m_error(m, "Неподдерживаемый формат настроек");
-  const char *integer_fields[] = {"schema", "interval_hours", "keep_backups",
+  const char *integer_fields[] = {"schema", "keep_backups",
                                   "diagnostic_retries",
                                   "diagnostic_interval_seconds"};
-  for (size_t i = 0; i < 5; i++)
+  for (size_t i = 0; i < sizeof(integer_fields) / sizeof(*integer_fields); i++)
     if (!json_object_is_type(m_get(c, integer_fields[i]), json_type_int))
       return m_error(m, "Ожидается целое число: %s", integer_fields[i]);
   const char *boolean_fields[] = {
@@ -39,7 +61,9 @@ int m_validate(struct manager *m, J *c) {
     if (m_get(c, boolean_fields[i]) &&
         !json_object_is_type(m_get(c, boolean_fields[i]), json_type_boolean))
       return m_error(m, "Ожидается переключатель: %s", boolean_fields[i]);
-  if (!interval(m_int(c, "interval_hours")) || m_int(c, "keep_backups") < 1 ||
+  if ((!m_get(c, "interval_minutes") &&
+       !json_object_is_type(m_get(c, "interval_hours"), json_type_int)) ||
+      !m_interval_minutes(c) || m_int(c, "keep_backups") < 1 ||
       m_int(c, "keep_backups") > 50 || m_int(c, "diagnostic_retries") < 1 ||
       m_int(c, "diagnostic_retries") > 3 ||
       m_int(c, "diagnostic_interval_seconds") < 1 ||
@@ -79,7 +103,7 @@ int m_validate(struct manager *m, J *c) {
     bool valid = m_id(id) && !m_get(seen, id) &&
                  strlen(m_str(s, "name")) <= 120 &&
                  !strcmp(m_str(s, "format"), "hosts") &&
-                 interval(m_int(s, "interval_hours"));
+                 m_interval_minutes(s);
     if (!strncmp(url, "local:", 6))
       valid = valid && m_id(url + 6);
     else {

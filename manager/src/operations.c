@@ -603,6 +603,38 @@ static void cache_gc(struct manager *m) {
   }
   json_object_put(keep);
 }
+static time_t source_time(const char *text) {
+  int y, mo, d, h, mi, s;
+  if (sscanf(text, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) != 6 ||
+      y < 1970 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+      h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 60)
+    return 0;
+  /* The stored timestamps are UTC. Convert without using the router timezone. */
+  int year = y - (mo <= 2);
+  int era = year / 400;
+  unsigned yoe = (unsigned)(year - era * 400);
+  unsigned mp = (unsigned)(mo + (mo > 2 ? -3 : 9));
+  unsigned days = (153 * mp + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + days;
+  return (time_t)((int64_t)(era * 146097 + (int)doe - 719468) * 86400 +
+                  h * 3600 + mi * 60 + s);
+}
+time_t m_next_source_check(J *config, J *source, J *state) {
+  if (strcmp(m_str(source, "url"), m_str(state, "url")))
+    return 0;
+  int64_t failures = m_int(state, "failures");
+  time_t checked = source_time(m_str(state, "checked"));
+  if (!checked)
+    return source_time(m_str(state, "next"));
+  if (failures > 0 && failures < 4)
+    return checked + (60 << failures);
+  int minutes = m_interval_minutes(source);
+  int global = m_interval_minutes(config);
+  if (global < minutes)
+    minutes = global;
+  time_t success = failures ? 0 : source_time(m_str(state, "success"));
+  return (success ? success : checked) + minutes * 60;
+}
 int m_update(struct manager *m, bool force, const char *id, bool apply) {
   if (m->resident) {
     char executable[4096];
@@ -734,10 +766,6 @@ int m_update(struct manager *m, bool force, const char *id, bool apply) {
         m_num(st, "ips", json_object_object_length(ips));
         json_object_put(ips);
         json_timestamp(st, "success", time(NULL));
-        int64_t interval = m_int(s, "interval_hours");
-        if (interval > m_int(m->config, "interval_hours"))
-          interval = m_int(m->config, "interval_hours");
-        json_timestamp(st, "next", time(NULL) + (time_t)interval * 3600);
         m_num(st, "failures", 0);
         m_text(st, "error", "");
         m_text(st, "status", unchanged ? "Без изменений" : "Обновлён");
@@ -753,12 +781,9 @@ int m_update(struct manager *m, bool force, const char *id, bool apply) {
       m_num(st, "failures", n);
       m_text(st, "status", "Ошибка; сохранена последняя рабочая версия");
       m_text(st, "error", m->error);
-      json_timestamp(st, "next",
-                     time(NULL) +
-                         (n < 4 ? (time_t)(60 << n)
-                                : (time_t)m_int(s, "interval_hours") * 3600));
       m_event(m, sid, "ошибка", m->error, NULL);
     }
+    json_timestamp(st, "next", m_next_source_check(m->config, s, st));
     m_add(states, sid, st);
     if (parsed)
       json_object_put(parsed);

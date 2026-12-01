@@ -24,13 +24,17 @@ extern int manager_main(int,char **);
 
 /* C11 DNS service. */
 static _Atomic bool stopping, reloading;
+static _Atomic int stop_signal;
 static pthread_rwlock_t hosts_lock=PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t cache_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t telemetry_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t health_lock=PTHREAD_MUTEX_INITIALIZER;
 static void signal_handler(int signal) {
     if (signal == SIGHUP) reloading = 1;
-    else stopping = 1;
+    else {
+        stop_signal=signal;
+        stopping=1;
+    }
 }
 struct group_health {
     char *url, *key;
@@ -1162,6 +1166,11 @@ int main(int argc,char **argv) {
     signals.sa_handler=signal_handler; sigemptyset(&signals.sa_mask);
     sigaction(SIGTERM,&signals,NULL); sigaction(SIGINT,&signals,NULL); sigaction(SIGHUP,&signals,NULL);
     signal(SIGPIPE,SIG_IGN);
+    if (control_started)
+        fprintf(stderr,"SmartDNS started: PID %ld, %s\n",(long)getpid(),config->listen);
+    else
+        fprintf(stderr,"SmartDNS startup failed: %zu of 4 DNS workers, no control thread\n",
+                started_workers);
     uint64_t next_probe=dns_now_ms()+2000,round_end=next_probe+30000;
     uint64_t next_prune=dns_now_ms()+30000;
     unsigned probe_pool=0; size_t probe_index=0;
@@ -1232,6 +1241,9 @@ int main(int argc,char **argv) {
             }
         }
     }
+    int terminating_signal=atomic_load(&stop_signal);
+    if (terminating_signal)
+        fprintf(stderr,"SmartDNS stopping: signal %d\n",terminating_signal);
     pthread_mutex_lock(&pool.mutex);
     pool.shutdown=true;
     while (pool.count) {

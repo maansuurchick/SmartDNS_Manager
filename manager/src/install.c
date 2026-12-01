@@ -583,6 +583,7 @@ static int cleanup(struct installation *i) {
     return -1;
   if (i->keenetic) {
     unlink("/opt/var/log/smartdns-dns.log");
+    unlink("/opt/var/log/smartdns-dns.log.previous");
     unlink("/opt/var/log/smartdns-manager.log");
     unlink("/opt/var/run/smartdns-dns.pid");
     unlink("/opt/var/run/smartdns-manager.pid");

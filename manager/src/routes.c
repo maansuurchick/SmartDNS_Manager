@@ -100,24 +100,27 @@ static J *status(struct manager *m) {
 #else
   m_text(v, "architecture", "amd64");
 #endif
-  m_add(v, "state", m_copy(m->state));
+  J *state = m_copy(m->state);
+  m_add(v, "state", state);
   m_num(v, "domains", m->domains);
   m_num(v, "wildcards", m->wildcards);
   m_num(v, "ips", m->ips);
   m_num(v, "sources", json_object_array_length(m_get(m->config, "sources")));
   m_flag(v, "auto_update", m_bool(m->config, "auto_update"));
-  const char *next = "";
+  time_t next = 0;
   J *sources = m_get(m->config, "sources");
   for (size_t i = 0; i < json_object_array_length(sources); i++) {
     J *s = json_object_array_get_idx(sources, i);
     if (!m_bool(s, "enabled"))
       continue;
-    const char *time =
-        m_str(m_get(m_get(m->state, "sources"), m_str(s, "id")), "next");
-    if (!*next || strcmp(time, next) < 0)
-      next = time;
+    J *source_state = m_get(m_get(state, "sources"), m_str(s, "id"));
+    time_t due = m_next_source_check(m->config, s, source_state);
+    if (source_state)
+      json_timestamp(source_state, "next", due);
+    if (due && (!next || due < next))
+      next = due;
   }
-  m_text(v, "next_update", *next ? next : "0001-01-01T00:00:00Z");
+  json_timestamp(v, "next_update", next);
   J *profile = m_profile(m);
   if (profile) {
     m_text(v, "dns_profile", m_str(profile, "mode"));
@@ -426,7 +429,7 @@ static J *action(struct manager *m, J *a) {
         m_text(s, "format", "hosts");
         m_flag(s, "enabled", true);
         m_num(s, "priority", 10);
-        m_num(s, "interval_hours", 24);
+        m_num(s, "interval_minutes", 1440);
         json_object_array_add(sources, s);
       }
     }
