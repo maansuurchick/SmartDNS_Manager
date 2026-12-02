@@ -20,6 +20,23 @@ static void check(const char *response, const char *expected) {
   close(pair[1]);
 }
 int main(void) {
+  const char upper[] = "\xef\xbb\xbf \r\n<HTML lang=\"ru\">";
+  const char doctype[] = " \t<!DOCTYPE HTML PUBLIC \"fixture\">";
+  const char commented[] = "# <html> in a comment\n1.1.1.1 example.test\n";
+  assert(html_response(upper, sizeof(upper) - 1));
+  assert(html_response(doctype, sizeof(doctype) - 1));
+  assert(!html_response(commented, sizeof(commented) - 1));
+  assert(!html_response("<htmlish>", sizeof("<htmlish>") - 1));
+  struct upstream upstream;
+  assert(upstream_init(&upstream, "https://resolver.example?x/path"));
+  assert(upstream_init(&upstream, "h3://resolver.example?x/path"));
+  assert(!upstream_init(&upstream, "https://resolver.example/dns-query?x=1"));
+  assert(!strcmp(upstream.host, "resolver.example") &&
+         !strcmp(upstream.path, "/dns-query?x=1"));
+  upstream_free(&upstream);
+  assert(!m_source_url("https://resolver.example?x=1", &upstream));
+  assert(!strcmp(upstream.path, "/?x=1"));
+  upstream_free(&upstream);
   check("HTTP/1.1 200 OK\r\n\r\nrow\r\nContent-Length: 1\r\n",
         "row\r\nContent-Length: 1\r\n");
   check("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ntest", NULL);

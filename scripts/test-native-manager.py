@@ -49,6 +49,16 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   assert request(base,'/api/status?summary=1')['state'] == {
       k:status['state'][k] for k in ('last_error','pending','applied')}
   request(base,'/api/unknown',expected=404)
+  request(base,'/api/status',expected=403,headers={'Host':'panel.example.test'})
+  request(base,'/api/export?kind=config',expected=403,headers={'Host':'panel.example.test'})
+  assert request(base.replace('127.0.0.1','localhost'),'/api/status')['version']==VERSION
+  for headers in ({'Sec-Fetch-Site':'cross-site'}, {'Sec-Fetch-Site':'same-site'},
+                  {'Origin':'http://other.example.test'}, {'Origin':'null'}):
+   request(base,'/api/cache','POST',{},expected=403,headers=headers)
+  request(base,'/api/cache','POST',{},expected=415,headers={'Content-Type':'text/plain'})
+  request(base,'/api/cache','POST',{},expected=415,headers={'Content-Type':'application/jsonp'})
+  request(base,'/api/cache','POST',{},headers={
+   'Content-Type':'application/json; charset=utf-8','Origin':base,'Sec-Fetch-Site':'same-origin'})
   page = request(base,'/',raw=True)
   assert b'{{MANAGER_VERSION}}' not in page
   compressed = request(base,'/',raw=True,headers={'Accept-Encoding':'br, gzip;q=1.0'})
@@ -167,6 +177,11 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(lambda _:request(base,'/api/records'),range(12)))
   panel.terminate();assert panel.wait(timeout=20)==0
   assert query(('127.0.0.1',dns_port),'manual.test')[-4:]==socket.inet_aton('8.8.8.8')
+  # Put the oldest diagnostic last alphabetically to verify time-based eviction.
+  seeded=json.loads(state_path.read_text())
+  seeded['diagnostics']={f'a-{i:03}.invalid':{'time':'2025-01-02T00:00:00Z'} for i in range(199)}
+  seeded['diagnostics']['z-oldest.invalid']={'time':'2025-01-01T00:00:00Z'}
+  state_path.write_text(json.dumps(seeded))
   # Every source, import and active snapshot remains available across a panel restart.
   panel=launch('serve','--data',data,'--dns-config',conf,'--dns-init',init,'--listen',f'127.0.0.1:{web_port}');time.sleep(.2)
   assert request(base,'/api/records')['total']==4
@@ -178,6 +193,38 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/config','PUT',request(base,'/api/config'))
   saved=json.loads((data/'state.json').read_text())
   assert all(saved[key]==persisted[key] for key in ('history','diagnostics'))
+  new='new-diagnostic.invalid'
+  result=request(base,'/api/action','POST',{'action':'diagnose','domain':new})
+  assert result['domain']==new
+  diagnostics=json.loads(state_path.read_text())['diagnostics']
+  assert len(diagnostics)==200 and new in diagnostics
+  assert 'a-000.invalid' in diagnostics and 'z-oldest.invalid' not in diagnostics
+  for hosts_path, message in ((d/'missing.hosts', b'HOSTS:'),
+                              (data/'active.hosts', b'cannot allocate DNS listener')):
+   invalid_conf=d/'invalid-dns.conf'
+   invalid_conf.write_text(conf.read_text().replace(str(data/'active.hosts'),str(hosts_path)))
+   failed=subprocess.run([BINARY,'dns','-c',str(invalid_conf)],capture_output=True,timeout=10)
+   assert failed.returncode==1 and message in failed.stderr,failed.stderr
+   assert b'Sanitizer' not in failed.stderr and b'runtime error:' not in failed.stderr,failed.stderr
+  try:
+   with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as listener:
+    listener.bind(('::1',0))
+  except OSError:
+   print('IPv6 panel check skipped: IPv6 loopback unavailable',flush=True)
+  else:
+   panel.terminate();assert panel.wait(timeout=20)==0
+   v6_port=port()
+   panel=launch('serve','--data',data,'--dns-config',conf,'--dns-init',init,'--listen',f'[::]:{v6_port}')
+   v6_base=f'http://[::1]:{v6_port}'
+   for attempt in range(100):
+    try:
+     assert request(v6_base,'/api/status')['version']==VERSION
+     break
+    except urllib.error.URLError:
+     time.sleep(.05)
+   else:raise AssertionError('IPv6 panel not ready')
+   assert request(f'http://127.0.0.1:{v6_port}','/api/status')['version']==VERSION
+   request(v6_base,'/api/cache','POST',{},headers={'Origin':v6_base,'Sec-Fetch-Site':'same-origin'})
   print('C11 panel: assets, subscriptions, groups, IPv4/IPv6, diagnostics, snapshots, rollback guards, service controls, restart and independent DNS passed',flush=True)
  finally:
   for child in children:

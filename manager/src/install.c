@@ -669,12 +669,30 @@ static int upgrade_rollback(struct installation *i, const char *journal) {
     return -1;
   return upgrade_finish(i, journal);
 }
+static bool upgrade_files_match(J *installed, J *manifest, const char *const *files,
+                                const char *const *package_files, size_t count) {
+  for (size_t n = 0; n < count; ++n)
+    if (strcmp(m_str(installed, files[n]), m_str(manifest, package_files[n])))
+      return false;
+  return true;
+}
 static int upgrade_installation(struct installation *i, const char *journal) {
   if (!owner_valid(i) || !m_bool(i->owner, "committed"))
     return m_error(&i->m, "Не найдена завершённая установка SmartDNS 0.6.x");
   if (validate_files(i, true) || validate_files(i, false))
     return -1;
-  if (!strcmp(m_str(i->owner, "version"), SMARTDNS_VERSION)) {
+  const char *files[] = {i->bin, i->m.init, i->panel};
+  const char *names[] = {"binary", "dns-service", "panel-service"};
+  const char *package_files[] = {"bin/smartdns-manager", "services/smartdns-dns",
+                                 "services/smartdns-manager"};
+  char path[4352];
+  snprintf(path, sizeof(path), "%s/manifest.json", i->package);
+  J *manifest = m_json_file(path);
+  if (!manifest)
+    return m_error(&i->m, "Нет списка контрольных сумм пакета");
+  if (!strcmp(m_str(i->owner, "version"), SMARTDNS_VERSION) &&
+      upgrade_files_match(m_get(i->owner, "files"), manifest, files, package_files, 3)) {
+    json_object_put(manifest);
     puts("SmartDNS Manager " SMARTDNS_VERSION " уже установлен.");
     return 0;
   }
@@ -685,15 +703,6 @@ static int upgrade_installation(struct installation *i, const char *journal) {
   /* Require the same working system DNS path after the update, if present before it. */
   const bool verify_system = !m_verify(&i->m, system);
   *i->m.error = 0;
-  const char *files[] = {i->bin, i->m.init, i->panel};
-  const char *names[] = {"binary", "dns-service", "panel-service"};
-  const char *package_files[] = {"bin/smartdns-manager", "services/smartdns-dns",
-                                 "services/smartdns-manager"};
-  char path[4352];
-  snprintf(path, sizeof(path), "%s/manifest.json", i->package);
-  J *manifest = m_json_file(path);
-  if (!manifest)
-    return m_error(&i->m, "Нет списка контрольных сумм пакета");
   J *hashes = json_object_new_object();
   for (size_t n = 0; n < 3; ++n) {
     upgrade_path(i, names[n], path);

@@ -68,6 +68,19 @@ int fake_dns(const char *address,const char *domain,uint16_t type,bool tcp,uint8
   return 0;
 }
 int main(void) {
+  const char *files[] = {"/opt/sbin/smartdns-manager", "/opt/etc/init.d/smartdns-dns"};
+  const char *package_files[] = {"bin/smartdns-manager", "services/smartdns-dns"};
+  J *installed = json_object_new_object(), *manifest = json_object_new_object();
+  for (size_t n = 0; n < 2; ++n) {
+    m_text(installed, files[n], "original");
+    m_text(manifest, package_files[n], "original");
+  }
+  assert(upgrade_files_match(installed, manifest, files, package_files, 2));
+  m_text(manifest, package_files[0], "rebuilt");
+  assert(!upgrade_files_match(installed, manifest, files, package_files, 2));
+  json_object_put(installed);
+  json_object_put(manifest);
+
   assert(recovery_probe("8.8.8.8:53")==2);assert(queries==2);
   transports=1;assert(recovery_probe("8.8.8.8:53")==1);
   empty_answer=true;assert(!recovery_probe("8.8.8.8:53"));empty_answer=false;

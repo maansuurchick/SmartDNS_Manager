@@ -88,6 +88,31 @@ int main(void) {
     assert(cache_get(&cache, query, query_size, answer, &cached_size, 99) == 0);
     cache_clear(&cache);
     assert(cache_get(&cache, query, query_size, answer, &cached_size, 110) == 0);
+
+    /* A negative AAAA reply with a literal dot in one SOA mailbox label. */
+    static const uint8_t negative_aaaa[] = {
+        0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x06, 0x6e, 0x6f, 0x74, 0x69, 0x66, 0x79, 0x04, 0x61, 0x74, 0x6f, 0x6c,
+        0x02, 0x72, 0x75, 0x00, 0x00, 0x1c, 0x00, 0x01, 0xc0, 0x13, 0x00, 0x06,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x00, 0x2b, 0x06, 0x6e, 0x73, 0x33,
+        0x2d, 0x6c, 0x32, 0x03, 0x6e, 0x69, 0x63, 0xc0, 0x18, 0x07, 0x69, 0x74,
+        0x2e, 0x61, 0x74, 0x6f, 0x6c, 0xc0, 0x13, 0x78, 0x3a, 0x6b, 0x06, 0x00,
+        0x00, 0x05, 0xa0, 0x00, 0x00, 0x1c, 0x20, 0x00, 0x12, 0x75, 0x00, 0x00,
+        0x00, 0x02, 0x58,
+    };
+    struct dns_question negative_question;
+    assert(!dns_question(negative_aaaa, sizeof(negative_aaaa), &negative_question));
+    assert(negative_question.type == 28 && dns_u16(negative_aaaa + 6) == 0);
+    assert(!dns_validate(negative_aaaa, sizeof(negative_aaaa)));
+    memcpy(query, negative_aaaa, negative_question.end);
+    dns_put16(query + 2, 0x0100);
+    dns_put16(query + 8, 0);
+    assert(cache_store(&cache, query, negative_question.end, negative_aaaa,
+                       sizeof(negative_aaaa), 100, 86400) == 1);
+    assert(cache_get(&cache, query, negative_question.end, answer, &cached_size, 105) == 1);
+    assert(dns_u32(answer + negative_question.end + 6) == 185);
+    assert(!cache_get(&cache, query, negative_question.end, answer, &cached_size, 290));
+    assert(dns_validate(negative_aaaa, sizeof(negative_aaaa) - 1) == -1);
     cache_free(&cache);
     assert(hosts_load("builtin", &table, error, sizeof(error)) == 0);
     assert(table.count > 0);

@@ -35,11 +35,16 @@ int dns_name(const uint8_t *packet, size_t length, size_t *offset,
         }
         if (label & 192) return -1;
         if (label == 0) {
-            name[used] = 0;
+            if (name) name[used] = 0;
             *offset = jumped ? resume : pos;
             return 0;
         }
         if (pos + label > length || used + label + (used != 0) >= DNS_MAX_NAME) return -1;
+        if (!name) {
+            used += label + (used != 0);
+            pos += label;
+            continue;
+        }
         if (used) name[used++] = '.';
         for (unsigned i = 0; i < label; i++) {
             unsigned c = packet[pos++];
@@ -81,16 +86,15 @@ size_t dns_make_question(uint8_t packet[512],const char *name,uint16_t type,uint
 static int walk_packet(const uint8_t *packet,size_t length,uint8_t *mutable,uint32_t age,uint32_t *ttl) {
     if (length < 12) return -1;
     size_t pos = 12;
-    char name[DNS_MAX_NAME];
     uint32_t minimum = UINT32_MAX;
     for (unsigned i = 0; i < dns_u16(packet + 4); i++) {
-        if (dns_name(packet, length, &pos, name) || pos + 4 > length) return -1;
+        if (dns_name(packet, length, &pos, NULL) || pos + 4 > length) return -1;
         pos += 4;
     }
     unsigned answers = dns_u16(packet + 6) + dns_u16(packet + 8);
     unsigned total = answers + dns_u16(packet + 10);
     for (unsigned i = 0; i < total; i++) {
-        if (dns_name(packet, length, &pos, name) || pos + 10 > length) return -1;
+        if (dns_name(packet, length, &pos, NULL) || pos + 10 > length) return -1;
         uint16_t type = dns_u16(packet + pos), size = dns_u16(packet + pos + 8);
         if (pos + 10 + size > length) return -1;
         if (type != 41) {
@@ -99,8 +103,8 @@ static int walk_packet(const uint8_t *packet,size_t length,uint8_t *mutable,uint
             if (mutable) dns_put32(mutable + pos + 4, value > age ? value - age : 0);
             if (i < answers && type == 6) {
                 size_t soa = pos + 10;
-                if (dns_name(packet, length, &soa, name) ||
-                    dns_name(packet, length, &soa, name) || soa + 20 != pos + 10 + size) return -1;
+                if (dns_name(packet, length, &soa, NULL) ||
+                    dns_name(packet, length, &soa, NULL) || soa + 20 != pos + 10 + size) return -1;
                 uint32_t negative = dns_u32(packet + soa + 16);
                 if (negative < minimum) minimum = negative;
             }
@@ -122,11 +126,10 @@ size_t dns_udp_limit(const uint8_t *packet,size_t length) {
     struct dns_question q;
     if (dns_question(packet,length,&q)) return 512;
     size_t pos=q.end;
-    char name[DNS_MAX_NAME];
     unsigned preceding=dns_u16(packet+6)+dns_u16(packet+8);
     unsigned count=preceding+dns_u16(packet+10);
     for (unsigned i=0;i<count;i++) {
-        if (dns_name(packet,length,&pos,name) || pos+10>length) return 512;
+        if (dns_name(packet,length,&pos,NULL) || pos+10>length) return 512;
         unsigned type=dns_u16(packet+pos),size=dns_u16(packet+pos+8);
         if (pos+10+size>length) return 512;
         if (i>=preceding && type==41) {

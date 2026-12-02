@@ -32,7 +32,7 @@ function managerRemovalPanel() {
 async function updaterRequest(action, options = {}) {
   const response = await fetch('/api/manager-update/' + action, options);
   const data = await response.json();
-  if (!response.ok) throw Error(data.message || 'Ошибка обновления');
+  if (!response.ok) throw Error(data.message || data.error || 'Ошибка обновления');
   return data;
 }
 

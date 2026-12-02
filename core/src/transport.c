@@ -204,18 +204,18 @@ int upstream_init(struct upstream *s, const char *url) {
     char address[512];
     if (length >= sizeof(address)) return -1;
     memcpy(address,authority,length); address[length]=0;
-    if (strchr(address,'@')) return -1;
+    if (strpbrk(address,"@?")) return -1;
     bool http = s->protocol==DNS_DOH || s->protocol==DNS_DOH3;
     if (numeric_address(address,s->host,s->port,http ? "443" : "853")) return -1;
     if (http) {
         if (!path || strlen(path)>=sizeof(s->path)) return -1;
         if (s->protocol==DNS_DOH3) {
-            if (path[1]==0 || strchr(address,'?')) return -1;
+            if (path[1]==0) return -1;
             for (const unsigned char *p=(const unsigned char *)path; *p; p++)
                 if (*p<=0x20 || *p>=0x7f) return -1;
         }
         strcpy(s->path,path);
-    } else if (path || strchr(authority,'?')) return -1;
+    } else if (path) return -1;
     return 0;
 }
 void upstream_disconnect(struct upstream *s) {

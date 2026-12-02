@@ -1214,7 +1214,8 @@ int main(int argc,char **argv) {
         config_free(config); free(config); transport_cleanup(); return 1;
     }
     if (hosts_load(config->hosts,&hosts,error,sizeof(error))) {
-        fprintf(stderr,"HOSTS: %s\n",error); config_free(config); free(config); return 1;
+        fprintf(stderr,"HOSTS: %s\n",error);
+        config_free(config); free(config); transport_cleanup(); return 1;
     }
     if (!config->gateway_mode) load_ai_routes(config->hosts,&hosts);
     if (update_group_servers(config,&hosts)<0) {
@@ -1230,7 +1231,8 @@ int main(int argc,char **argv) {
         if (udp>=0) close(udp);
         if (tcp>=0) close(tcp);
         if (control>=0) { close(control); unlink(control_path); }
-        hosts_free(&hosts); config_free(config); free(config); free(query); free(answer); return 1;
+        hosts_free(&hosts); config_free(config); free(config); free(query); free(answer);
+        transport_cleanup(); return 1;
     }
     struct configuration *inspector=clone_config(config);
     struct worker_pool pool={0};

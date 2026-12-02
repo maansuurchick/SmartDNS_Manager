@@ -429,13 +429,17 @@ J *m_diagnose(struct manager *m, const char *raw, const char *public_dns) {
   J *diagnostics = m_get(m->state, "diagnostics");
   m_add(diagnostics, domain, m_copy(r));
   if (json_object_object_length(diagnostics) > 200) {
-    size_t count;
-    char **keys = m_keys(diagnostics, &count);
-    if (count && strcmp(keys[0], domain))
-      json_object_object_del(diagnostics, keys[0]);
-    else if (count > 1)
-      json_object_object_del(diagnostics, keys[1]);
-    free(keys);
+    const char *oldest_domain = NULL, *oldest_time = NULL;
+    json_object_object_foreach(diagnostics, name, entry) {
+      if (!strcmp(name, domain)) continue;
+      /* Diagnostic times use fixed-width UTC format. Missing times sort first. */
+      const char *checked = m_str(entry, "time");
+      if (!oldest_time || strcmp(checked, oldest_time) < 0) {
+        oldest_domain = name;
+        oldest_time = checked;
+      }
+    }
+    if (oldest_domain) json_object_object_del(diagnostics, oldest_domain);
   }
   m_save(m);
   return r;

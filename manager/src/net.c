@@ -449,6 +449,18 @@ int m_fetch_dns_list(struct manager *m, const char *url, J *previous, bool force
   return https_request(m, url, NULL, false, previous, force, body, metadata,
                        status, 0, dns_now_ms() + 6000, 48U << 10);
 }
+static bool html_response(const char *text, size_t size) {
+  if (size >= 3 && !memcmp(text, "\xef\xbb\xbf", 3)) text += 3;
+  while (isspace((unsigned char)*text)) text++;
+  if (!strncasecmp(text, "<!doctype", 9) && isspace((unsigned char)text[9])) {
+    text += 9;
+    while (isspace((unsigned char)*text)) text++;
+  } else {
+    if (*text++ != '<') return false;
+  }
+  return !strncasecmp(text, "html", 4) &&
+      (isspace((unsigned char)text[4]) || text[4] == '>' || text[4] == '/');
+}
 int m_fetch(struct manager *m, const char *url, J *previous, bool force,
             struct buffer *body, J **metadata) {
   int code = 0;
@@ -466,7 +478,7 @@ int m_fetch(struct manager *m, const char *url, J *previous, bool force,
   if (code != 200)
     return m_error(m, "HTTPS: %d", code);
   if (!body->size || memchr(body->data, 0, body->size) ||
-      strstr(body->data, "<html"))
+      html_response(body->data, body->size))
     return m_error(m, "Получен пустой файл или HTML вместо HOSTS");
   char hash[65];
   m_hash(body->data, body->size, hash);

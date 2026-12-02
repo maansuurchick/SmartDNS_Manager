@@ -2,7 +2,7 @@
 let runtimeState=null,runtimeBusy=false,logPaused=false,logSearch='',logPath='',logOffset=0,chartMinutes=60;
 function observeError(message){notice(message,true);if($('#modal').open){let box=$('#modal-error');if(!box){box=document.createElement('div');box.id='modal-error';box.className='note warning';box.setAttribute('role','alert');$('#modal-body').prepend(box)}box.textContent=message}}
 const pathNames={hosts:'Локальный HOSTS',cache:'Кэш',upstream:'Основной DNS',fallback:'Резервный DNS',gateway:'Cloudflare Gateway',gateway_fallback:'Обход Gateway',ntp:'NTP bootstrap',group:'DNS группы'};
-const pathTone={hosts:'green',cache:'cyan',upstream:'blue',fallback:'amber',gateway:'violet',gateway_fallback:'amber',ntp:'slate'};
+const pathTone={hosts:'green',cache:'cyan',upstream:'blue',fallback:'amber',gateway:'violet',gateway_fallback:'amber',ntp:'slate',group:'violet'};
 const num=v=>Number(v||0).toLocaleString('ru-RU'),ms=v=>Number(v||0).toLocaleString('ru-RU',{maximumFractionDigits:1})+' мс';
 const serviceIcon=name=>`<svg class="svg-icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const ob=(text,action,extra='',cl='')=>`<button type="button" class="${cl}" data-observe="${action}" ${extra}>${text}</button>`;

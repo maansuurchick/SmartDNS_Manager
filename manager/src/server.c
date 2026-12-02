@@ -55,7 +55,9 @@ void m_http_reply(int fd, const struct response *response) {
            "%zu\r\nConnection: close\r\nX-Content-Type-Options: "
            "nosniff\r\nCache-Control: no-store\r\n",
            response->status, response->status == 200 ? "OK" :
-           response->status == 404 ? "Not Found" : "Bad Request",
+           response->status == 403 ? "Forbidden" :
+           response->status == 404 ? "Not Found" :
+           response->status == 415 ? "Unsupported Media Type" : "Bad Request",
            response->type ? response->type : "application/octet-stream",
            response->body.size);
   if (response->static_asset) m_buffer(&output, "Vary: Accept-Encoding\r\n", 23);
@@ -69,22 +71,59 @@ void m_http_reply(int fd, const struct response *response) {
                 response->body.size);
   free(output.data);
 }
-/* A router IP in the URL prevents a DNS-rebound site from authorizing removal. */
-static bool router_authority(int fd, const char *host, size_t size) {
+/* Only the address reached by this connection may serve the management API. */
+static bool router_authority(int fd, const char *host, size_t size, bool allow_localhost) {
   struct sockaddr_storage address;
   socklen_t len = sizeof(address);
   char ip[INET6_ADDRSTRLEN + IF_NAMESIZE + 1], port[sizeof("65535")];
   char authority[sizeof(ip) + sizeof(port) + 3];
-  if (!host || getsockname(fd, (struct sockaddr *)&address, &len) ||
-      getnameinfo((struct sockaddr *)&address, len, ip, sizeof(ip), port,
+  if (getsockname(fd, (struct sockaddr *)&address, &len))
+    return false;
+  if (address.ss_family == AF_INET6) {
+    const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&address;
+    if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+      struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = v6->sin6_port};
+      memcpy(&v4.sin_addr, &v6->sin6_addr.s6_addr[12], sizeof(v4.sin_addr));
+      memcpy(&address, &v4, sizeof(v4));
+      len = sizeof(v4);
+    }
+  }
+  if (getnameinfo((struct sockaddr *)&address, len, ip, sizeof(ip), port,
                   sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV))
     return false;
+  const char *separator = strcmp(port, "80") ? ":" : "";
+  const char *suffix = *separator ? port : "";
   int n = snprintf(authority, sizeof(authority),
-                   address.ss_family == AF_INET6 ? "[%s]:%s" : "%s:%s", ip, port);
-  if (!strcmp(port, "80") && n >= 3)
-    n -= 3;
+                   address.ss_family == AF_INET6 ? "[%s]%s%s" : "%s%s%s",
+                   ip, separator, suffix);
+  if (n > 0 && (size_t)n < sizeof(authority) && size == (size_t)n &&
+      !strncasecmp(host, authority, size))
+    return true;
+  if (!allow_localhost || (strcmp(ip, "127.0.0.1") && strcmp(ip, "::1")))
+    return false;
+  n = snprintf(authority, sizeof(authority), "localhost%s%s", separator, suffix);
   return n > 0 && (size_t)n < sizeof(authority) && size == (size_t)n &&
-      !memcmp(host, authority, size);
+      !strncasecmp(host, authority, size);
+}
+static bool panel_origin(const char *origin, size_t size, const char *host, size_t host_size) {
+  const char scheme[] = "http://";
+  size_t prefix = sizeof(scheme) - 1;
+  return size == prefix + host_size && !memcmp(origin, scheme, prefix) &&
+      !strncasecmp(origin + prefix, host, host_size);
+}
+static bool json_content_type(const char *value, const char *end) {
+  if (memchr(value, ',', (size_t)(end - value))) return false;
+  const char *parameter = memchr(value, ';', (size_t)(end - value));
+  if (parameter) end = parameter;
+  while (end > value && (end[-1] == ' ' || end[-1] == '\t')) end--;
+  const char type[] = "application/json";
+  return (size_t)(end - value) == sizeof(type) - 1 &&
+      !strncasecmp(value, type, sizeof(type) - 1);
+}
+static void api_reject(struct response *response, int status, const char *error) {
+  response->status = status;
+  response->type = "application/json";
+  m_printf(&response->body, "{\"error\":\"%s\"}", error);
 }
 static bool accepts_gzip(const char *value, const char *end) {
   while (value < end) {
@@ -175,10 +214,11 @@ static void serve_client(struct http_pool *pool, int fd) {
       (strcmp(version, "HTTP/1.1") && strcmp(version, "HTTP/1.0")))
     goto done;
   size_t content_length = 0;
-  const char *host = NULL;
-  size_t host_size = 0;
+  const char *host = NULL, *origin = NULL;
+  size_t host_size = 0, origin_size = 0;
   bool length_seen = false, host_duplicate = false;
-  bool update_header = false, update_site = true, gzip = false;
+  bool origin_duplicate = false, type_seen = false, json_type = false;
+  bool update_header = false, fetch_site = true, gzip = false;
   for (char *line = strstr(headers, "\r\n");
        line && line < headers + header_size - 2;) {
     line += 2;
@@ -194,6 +234,18 @@ static void serve_client(struct http_pool *pool, int fd) {
         host++;
       host_size = (size_t)(end - host);
     }
+    if (!strncasecmp(line, "Origin:", 7)) {
+      origin_duplicate = origin != NULL;
+      origin = line + 7;
+      while (*origin == ' ' || *origin == '\t') origin++;
+      origin_size = (size_t)(end - origin);
+    }
+    if (!strncasecmp(line, "Content-Type:", 13)) {
+      const char *value = line + 13;
+      while (*value == ' ' || *value == '\t') value++;
+      json_type = !type_seen && json_content_type(value, end);
+      type_seen = true;
+    }
     if (!strncasecmp(line, "X-SmartDNS-Update:", 18)) {
       const char *value = line + 18;
       while (*value == ' ' || *value == '\t')
@@ -204,7 +256,7 @@ static void serve_client(struct http_pool *pool, int fd) {
       const char *value = line + 15;
       while (*value == ' ' || *value == '\t')
         value++;
-      update_site = update_site &&
+      fetch_site = fetch_site &&
           ((end - value == 11 && !memcmp(value, "same-origin", 11)) ||
            (end - value == 4 && !memcmp(value, "none", 4)));
     }
@@ -224,12 +276,24 @@ static void serve_client(struct http_pool *pool, int fd) {
     }
     line = end;
   }
-  if (!strncmp(target, "/api/manager-update/", 20)) {
-    bool approved = update_header && update_site;
-    if (!strcmp(target, "/api/manager-update/uninstall"))
-      approved = approved && !host_duplicate && router_authority(fd, host, host_size);
+  bool api = !strncmp(target, "/api/", 5);
+  bool update = !strncmp(target, "/api/manager-update/", 20);
+  bool numeric_only = !strcmp(target, "/api/manager-update/uninstall");
+  if (api && (!host || host_duplicate ||
+              !router_authority(fd, host, host_size, !numeric_only) ||
+              !fetch_site || origin_duplicate ||
+              (origin && !panel_origin(origin, origin_size, host, host_size)))) {
+    api_reject(&response, 403, "Откройте панель по IP-адресу роутера и повторите запрос");
+    goto reply;
+  }
+  if (update) {
+    bool approved = update_header;
     m_update_http(pool->manager, method, target, approved, fd,
                   headers + header_size, used - header_size, content_length, &response);
+    goto reply;
+  }
+  if (api && strcmp(method, "GET") && !json_type) {
+    api_reject(&response, 415, "Ожидается Content-Type: application/json");
     goto reply;
   }
   if (strcmp(method, "GET")) {
@@ -255,7 +319,7 @@ static void serve_client(struct http_pool *pool, int fd) {
   if (memchr(body, 0, content_length))
     goto done;
   body[content_length] = 0;
-  if (!strncmp(target, "/api/", 5)) {
+  if (api) {
     pthread_mutex_lock(&pool->manager->lock);
     m_route(pool->manager, method, target, body, &response);
     pthread_mutex_unlock(&pool->manager->lock);

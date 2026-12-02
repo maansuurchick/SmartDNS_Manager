@@ -31,7 +31,7 @@ struct manager {
   ino_t view_inode, ai_snapshot_inode;
   off_t view_size;
   time_t view_time;
-  int domains, wildcards, ips;
+  int64_t domains, wildcards, ips;
   unsigned ai_checking;
   uint64_t ai_applied;
   uint64_t ai_checked_ms[DNS_AI_PROFILE_COUNT];

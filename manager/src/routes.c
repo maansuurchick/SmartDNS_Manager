@@ -41,9 +41,9 @@ static void refresh_counts(struct manager *m) {
     free(result.body.data);
     if (!counts)
       return;
-    m->domains = (size_t)m_int(counts, "domains");
-    m->wildcards = (size_t)m_int(counts, "wildcards");
-    m->ips = (size_t)m_int(counts, "ips");
+    m->domains = m_int(counts, "domains");
+    m->wildcards = m_int(counts, "wildcards");
+    m->ips = m_int(counts, "ips");
     snprintf(m->marker, sizeof(m->marker), "%s", m_str(counts, "marker"));
     json_object_put(counts);
     m->view_inode = st.st_ino;

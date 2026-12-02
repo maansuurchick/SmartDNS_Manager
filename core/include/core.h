@@ -21,6 +21,7 @@ uint16_t dns_u16(const uint8_t *p);
 uint32_t dns_u32(const uint8_t *p);
 void dns_put16(uint8_t *p, uint16_t n);
 void dns_put32(uint8_t *p, uint32_t n);
+/* With no output buffer, validate the wire name without converting its labels to text. */
 int dns_name(const uint8_t *packet, size_t length, size_t *offset,
              char name[DNS_MAX_NAME]);
 int dns_question(const uint8_t *packet, size_t length, struct dns_question *q);
