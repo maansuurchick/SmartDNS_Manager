@@ -22,11 +22,14 @@ J *m_router_resources(void) {
   char line[256];
   unsigned long long total = 0, available = 0, free_mem = 0, buffers = 0,
                      cached = 0, reclaim = 0, shared = 0, value;
+  bool have_available = false;
   while (fgets(line, sizeof(line), f)) {
     if (sscanf(line, "MemTotal: %llu", &value) == 1)
       total = value;
-    else if (sscanf(line, "MemAvailable: %llu", &value) == 1)
+    else if (sscanf(line, "MemAvailable: %llu", &value) == 1) {
       available = value;
+      have_available = true;
+    }
     else if (sscanf(line, "MemFree: %llu", &value) == 1)
       free_mem = value;
     else if (sscanf(line, "Buffers: %llu", &value) == 1)
@@ -39,10 +42,9 @@ J *m_router_resources(void) {
       shared = value;
   }
   fclose(f);
-  if (!available) {
+  if (!have_available) {
     available = free_mem + buffers + cached + reclaim;
-    if (available > shared)
-      available -= shared;
+    available = available > shared ? available - shared : 0;
   }
   if (available > total)
     available = total;

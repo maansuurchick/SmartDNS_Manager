@@ -31,7 +31,11 @@ static const char fast[] = "https://fast.example.net/dns-query";
 static const char full[] = "https://full.example.net/dns-query";
 static const char reserve[] = "https://reserve.example.net/dns-query";
 static unsigned ipv6_checks, scans, reloads;
-static bool full_down, reserve_down, ipv6_only, ipv6_block;
+static bool full_down, reserve_down, ipv6_only, ipv6_block, service_down;
+static uint64_t signal_ms;
+static unsigned sample_rcode;
+static bool mixed_region;
+static const char sample_name[] = "ws.chatgpt.com";
 static const char *running_url = "";
 static unsigned fetched;
 static const char catalog_fixture[] = "{\"schema\":2,\"providers\":[{\"id\":\"full\",\"name\":\"Full\","
@@ -50,6 +54,11 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
         (preferred && full_down) || (!first && !preferred && reserve_down) || (ipv6_only && !v6))
         return -1;
     memcpy(wire, query, size);
+    if (preferred && !strcmp(question.name, sample_name) && sample_rcode) {
+        dns_put16(wire + 2, (uint16_t)(0x8180 | sample_rcode));
+        *length = size;
+        return 0;
+    }
     dns_put16(wire + 2, 0x8180);
     dns_put16(wire + 6, 1);
     dns_put16(wire + size, 0xc00c);
@@ -57,9 +66,17 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     dns_put16(wire + size + 4, 1);
     dns_put32(wire + size + 6, 60);
     dns_put16(wire + size + 10, v6 ? 16 : 4);
-    assert(inet_pton(v6 ? AF_INET6 : AF_INET, v6 ? "2606:4700:4700::1111" : "1.1.1.1",
+    const char *address = preferred ? (v6 ? "2606:4700:4700::1001" : "1.0.0.1") :
+                                      (v6 ? "2606:4700:4700::1111" : "1.1.1.1");
+    assert(inet_pton(v6 ? AF_INET6 : AF_INET, address,
                       wire + size + 12) == 1);
     *length = size + 12 + (v6 ? 16 : 4);
+    if (mixed_region && !v6 && !strcmp(question.name, "chatgpt.com")) {
+        memcpy(wire + *length, wire + size, 16);
+        assert(inet_pton(AF_INET, "8.8.8.8", wire + *length + 12) == 1);
+        dns_put16(wire + 6, 2);
+        *length += 16;
+    }
     server->health.latency_ms = first ? 1 : preferred ? 10 : 30;
     return 0;
 }
@@ -68,9 +85,15 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
                       struct buffer *body, int *status, bool *challenge) {
     (void)m; (void)end;
     assert(m_public(ip));
+    if (service_down && strstr(url, "chatgpt.com") &&
+        (!strcmp(ip, "1.0.0.1") || strstr(ip, "::1001"))) {
+        *status = 503;
+        return 0;
+    }
     if (strstr(url, "/cdn-cgi/trace")) {
         *status = 200;
-        const char *text = ipv6_block && strchr(ip, ':') ? "loc=RU\n" : "loc=DE\n";
+        const char *text = ((ipv6_block && strchr(ip, ':')) || (mixed_region && !strcmp(ip, "8.8.8.8")))
+                            ? "loc=RU\n" : "loc=DE\n";
         assert(!m_buffer(body, text, strlen(text)));
     } else if (strstr(url, "generativelanguage.googleapis.com")) {
         *status = 400;
@@ -88,10 +111,12 @@ static int fake_exec(const char *path, char *const args[], struct buffer *out, u
     assert(!strcmp(path, "/proc/self/exe") && !strcmp(args[1], "ai-dns-scan") &&
            !strcmp(args[4], "7") && limit == AI_SCAN_SECONDS);
     scans++;
+    if (signal_ms) assert(args[5] && !strcmp(args[5], sample_name) && !strcmp(args[6], "65"));
+    else assert(!args[5]);
     J *row = json_object_new_object();
     m_text(row, "url", full);
     m_text(row, "phase", "ready");
-    m_num(row, "next", time(NULL) + 1800);
+    m_num(row, "next", time(NULL) + AI_HEALTH_SECONDS);
     const char *data = json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN);
     int result = m_buffer(out, data, strlen(data));
     json_object_put(row);
@@ -104,6 +129,14 @@ static J *fake_ipc(struct manager *m, const char *method, const char *path, J *b
     if (!strcmp(path, "/ai-profiles")) {
         m_num(reply, "profiles", 1U << 7);
         m_text(reply, "7", running_url);
+        if (signal_ms) {
+            J *errors = json_object_new_object(), *sample = json_object_new_object();
+            m_text(sample, "name", sample_name);
+            m_num(sample, "type", 65);
+            m_num(sample, "at_ms", (int64_t)signal_ms);
+            m_add(errors, "7", sample);
+            m_add(reply, "errors", errors);
+        }
     } else {
         assert(!strcmp(path, "/reload"));
         reloads++;
@@ -136,6 +169,20 @@ static int fake_list(struct manager *m, const char *url, J *previous, bool force
 }
 
 int main(void) {
+    struct dns_question sample = {.type=65, .class_id=1};
+    strcpy(sample.name, sample_name);
+    struct ai_failures *signal = NULL;
+    ai_note_reply(&signal, &sample, 3, 1000);
+    assert(!signal);
+    ai_note_reply(&signal, &sample, -1, 2000);
+    ai_note_reply(&signal, &sample, 2, 3000);
+    assert(!ai_recent_failures(signal, 3000));
+    ai_note_reply(&signal, &sample, 5, 4000);
+    assert(ai_recent_failures(signal, 4000) && !ai_recent_failures(signal, 65000));
+    ai_note_reply(&signal, &sample, 2, 70000);
+    assert(!ai_recent_failures(signal, 70000));
+    ai_note_reply(&signal, &sample, 0, 71000);
+    assert(!signal);
     struct manager m = {0};
     struct bootstrap_servers boot = {0};
     uint8_t *wire = malloc(DNS_MAX_PACKET);
@@ -168,30 +215,64 @@ int main(void) {
            http_evidence(AI_WEB, 403, "", true) == AI_UNKNOWN &&
            http_evidence(AI_GOOGLE_API, 400, "location is not supported", false) == AI_BLOCKED);
 
-    J *row = scan(&m, 7, NULL, catalog, &boot, wire);
+    J *row = scan(&m, 7, NULL, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(row, "url"), full) && !strcmp(m_str(row, "phase"), "ready") && ipv6_checks);
+    service_down = true;
+    J *check = scan(&m, 7, row, catalog, &boot, wire, NULL);
+    assert(!strcmp(m_str(check, "phase"), "retry") &&
+           m_int(check,"next") <= time(NULL) + AI_RETRY_SECONDS);
+    J *alternative = scan(&m, 7, check, catalog, &boot, wire, NULL);
+    assert(!strcmp(m_str(alternative, "url"), reserve));
+    json_object_put(alternative);
+    service_down = false;
+    alternative = scan(&m, 7, check, catalog, &boot, wire, NULL);
+    assert(!strcmp(m_str(alternative, "url"), full) && !strcmp(m_str(alternative,"phase"),"ready"));
+    json_object_put(alternative);
+    json_object_put(check);
+    for (sample_rcode = 2; sample_rcode <= 5; sample_rcode += 3) {
+        J *replacement = scan(&m, 7, row, catalog, &boot, wire, &sample);
+        assert(!strcmp(m_str(replacement, "url"), reserve));
+        json_object_put(replacement);
+        reserve_down = true;
+        replacement = scan(&m, 7, row, catalog, &boot, wire, &sample);
+        assert(!strcmp(m_str(replacement, "url"), full) &&
+               !strcmp(m_str(replacement, "phase"), "unavailable"));
+        json_object_put(replacement);
+        reserve_down = false;
+    }
+    sample_rcode = 3;
+    J *recovered = scan(&m, 7, row, catalog, &boot, wire, &sample);
+    assert(!strcmp(m_str(recovered, "url"), full) && !strcmp(m_str(recovered,"phase"),"ready"));
+    json_object_put(recovered);
+    sample_rcode = 0;
     full_down = true;
-    J *retry = scan(&m, 7, row, catalog, &boot, wire);
+    J *retry = scan(&m, 7, row, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(retry, "url"), full) && !strcmp(m_str(retry, "phase"), "retry"));
     json_object_put(row);
-    row = scan(&m, 7, retry, catalog, &boot, wire);
+    row = scan(&m, 7, retry, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(row, "url"), reserve));
     json_object_put(row);
     reserve_down = true;
-    row = scan(&m, 7, retry, catalog, &boot, wire);
+    row = scan(&m, 7, retry, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(row, "url"), full) && !strcmp(m_str(row, "phase"), "unavailable"));
     json_object_put(row);
     json_object_put(retry);
     full_down = reserve_down = false;
     ipv6_only = true;
-    row = scan(&m, 7, NULL, catalog, &boot, wire);
+    row = scan(&m, 7, NULL, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(row, "url"), full));
     json_object_put(row);
     ipv6_only = false;
     ipv6_block = true;
-    row = scan(&m, 7, NULL, catalog, &boot, wire);
+    row = scan(&m, 7, NULL, catalog, &boot, wire, NULL);
     assert(!*m_str(row, "url"));
     json_object_put(row);
+    ipv6_block = false;
+    mixed_region = true;
+    row = scan(&m, 1, NULL, catalog, &boot, wire, NULL);
+    assert(!*m_str(row, "url"));
+    json_object_put(row);
+    mixed_region = false;
     json_object_put(catalog);
     assert(dns_ai_profile("0") == 0 && dns_ai_profile("39") == 39);
     assert(dns_ai_profile("40") == DNS_AI_PROFILE_COUNT && dns_ai_profile("32") == DNS_AI_PROFILE_COUNT &&
@@ -210,12 +291,12 @@ int main(void) {
     assert(catalog_valid(catalog));
     assert(!m_ai_transport("auto") && m_ai_transport("dot") == 4 && m_ai_transport("udp") < 0);
     ipv6_block = false;
-    row = scan(&m, 9, NULL, catalog, &boot, wire);
+    row = scan(&m, 9, NULL, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(row, "url"), h3_url));
     reserve_down = true;
-    retry = scan(&m, 1, row, catalog, &boot, wire);
+    retry = scan(&m, 1, row, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(retry, "phase"), "retry"));
-    J *fallback = scan(&m, 1, retry, catalog, &boot, wire);
+    J *fallback = scan(&m, 1, retry, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(fallback, "url"), full) &&
            !strcmp(m_str(fallback, "switch_reason"), "another_transport"));
     json_object_put(fallback);
@@ -257,6 +338,12 @@ int main(void) {
     assert(!m_ai_apply_ready(&m, 1U << 7) && scans == 1 && reloads == 1);
     m_ai_tick(&m);
     assert(scans == 1 && reloads == 1);
+    m.ai_checked_ms[7] = 0;
+    signal_ms = dns_now_ms();
+    m_ai_tick(&m);
+    assert(scans == 2 && reloads == 1);
+    m_ai_tick(&m);
+    assert(scans == 2 && reloads == 1);
     J *status = m_ai_status(&m);
     assert(!strcmp(m_str(m_get(status, "ai"), "phase"), "ready"));
     json_object_put(status);

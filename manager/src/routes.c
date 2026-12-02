@@ -11,7 +11,8 @@ extern const size_t smartdns_builtin_hosts_size;
 static void reply(struct manager *m, struct response *r, J *data, bool error) {
   J *out = data;
   if (error) {
-    r->status = 400;
+    if (r->status < 400)
+      r->status = 400;
     out = json_object_new_object();
     m_text(out, "error", *m->error ? m->error : "Операция не выполнена");
     m_add(out, "data", data);
@@ -82,7 +83,7 @@ static void refresh_counts(struct manager *m) {
   m->view_size = st.st_size;
   m->view_time = st.st_mtime;
 }
-static J *status(struct manager *m) {
+static J *status(struct manager *m, bool summary) {
   refresh_counts(m);
   J *v = json_object_new_object();
   m_text(v, "version", SMARTDNS_VERSION);
@@ -100,7 +101,22 @@ static J *status(struct manager *m) {
 #else
   m_text(v, "architecture", "amd64");
 #endif
-  J *state = m_copy(m->state);
+  J *state = json_object_new_object();
+  J *snapshot = summary ? json_object_get(m->state) : m_state_snapshot(m);
+  if (!snapshot) {
+    json_object_put(v);
+    json_object_put(state);
+    m_error(m, "Не удалось прочитать состояние панели");
+    return NULL;
+  }
+  json_object_object_foreach(snapshot, key, value) {
+    if (summary && strcmp(key, "applied") && strcmp(key, "pending") &&
+        strcmp(key, "last_error"))
+      continue;
+    /* Only the per-source response gets a computed next check. */
+    m_add(state, key, !strcmp(key, "sources") ? m_copy(value) : json_object_get(value));
+  }
+  json_object_put(snapshot);
   m_add(v, "state", state);
   m_num(v, "domains", m->domains);
   m_num(v, "wildcards", m->wildcards);
@@ -113,10 +129,11 @@ static J *status(struct manager *m) {
     J *s = json_object_array_get_idx(sources, i);
     if (!m_bool(s, "enabled"))
       continue;
-    J *source_state = m_get(m_get(state, "sources"), m_str(s, "id"));
+    const char *id = m_str(s, "id");
+    J *source_state = m_get(m_get(m->state, "sources"), id);
     time_t due = m_next_source_check(m->config, s, source_state);
-    if (source_state)
-      json_timestamp(source_state, "next", due);
+    if (source_state && !summary)
+      json_timestamp(m_get(m_get(state, "sources"), id), "next", due);
     if (due && (!next || due < next))
       next = due;
   }
@@ -618,9 +635,11 @@ void m_route(struct manager *m, const char *method, const char *target,
       return;
     }
   }
-  if (!strcmp(method, "GET") && !strcmp(path, "/api/status"))
-    data = status(m);
-  else if (!strcmp(method, "GET") && !strcmp(path, "/api/counts")) {
+  if (!strcmp(method, "GET") && !strcmp(path, "/api/status")) {
+    char summary[8];
+    m_query_parameter(target, "summary", summary, sizeof(summary));
+    data = status(m, !strcmp(summary, "1"));
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/api/counts")) {
     refresh_counts(m);
     data = json_object_new_object();
     m_num(data, "domains", m->domains);
@@ -643,7 +662,7 @@ void m_route(struct manager *m, const char *method, const char *target,
     failed = m_validate(m, input) || m_json_save(file, input);
     if (!failed) {
       json_object_put(m->config);
-      m->config = m_copy(input);
+      m->config = json_object_get(input);
       m_text(m->state, "pending", "");
       failed = m_save(m);
     }
@@ -671,14 +690,17 @@ void m_route(struct manager *m, const char *method, const char *target,
          allocator pages resident in the long-lived panel process. */
       const char *metadata =
           json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN);
-      m_buffer(&r->body, metadata, strlen(metadata) - 1);
-      if (snapshot.size > 2) {
-        m_buffer(&r->body, ",", 1);
-        m_buffer(&r->body, snapshot.data + 1, snapshot.size - 1);
-      } else
-        m_buffer(&r->body, "}", 1);
+      snapshot.size--;
+      if (!metadata || (snapshot.size > 1 && m_buffer(&snapshot, ",", 1)) ||
+          m_buffer(&snapshot, metadata + 1, strlen(metadata) - 1)) {
+        free(snapshot.data);
+        json_object_put(data);
+        m_error(m, "Не хватает памяти для ответа панели");
+        reply(m, r, NULL, true);
+        return;
+      }
+      r->body = snapshot;
       json_object_put(data);
-      free(snapshot.data);
       r->type = "application/json; charset=utf-8";
       if (input)
         json_object_put(input);

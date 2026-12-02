@@ -497,8 +497,8 @@ J *m_preview_json(struct preview *p) {
 }
 static int source_order(const void *a, const void *b) {
   J *x = *(J *const *)a, *y = *(J *const *)b;
-  int64_t diff = m_int(x, "priority") - m_int(y, "priority");
-  return diff < 0 ? -1 : diff > 0 ? 1 : strcmp(m_str(x, "id"), m_str(y, "id"));
+  int64_t left = m_int(x, "priority"), right = m_int(y, "priority");
+  return left < right ? -1 : left > right ? 1 : strcmp(m_str(x, "id"), m_str(y, "id"));
 }
 int m_preview(struct manager *m, struct preview *p) {
   memset(p, 0, sizeof(*p));

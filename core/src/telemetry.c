@@ -2,7 +2,34 @@
 #include "telemetry.h"
 #include <arpa/inet.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+bool ai_recent_failures(const struct ai_failures *f, uint64_t now) {
+    return f && f->times[0] && f->times[2] - f->times[0] <= 60000 &&
+           now - f->times[2] <= 60000;
+}
+
+void ai_note_reply(struct ai_failures **slot, const struct dns_question *q, int rcode, uint64_t now) {
+    if (q->class_id != 1 || (q->type != 1 && q->type != 28 && q->type != 64 && q->type != 65))
+        return;
+    struct ai_failures *f = *slot;
+    if (rcode != -1 && rcode != 2 && rcode != 5) {
+        if (f && (now - f->times[2] > 60000 ||
+                  (q->type == f->type && !strcmp(q->name, f->name)))) {
+            free(f);
+            *slot = NULL;
+        }
+        return;
+    }
+    if (strpbrk(q->name, "*:/") || !*q->name) return;
+    if (!f && !(f = *slot = calloc(1, sizeof(*f)))) return;
+    f->times[0] = f->times[1];
+    f->times[1] = f->times[2];
+    f->times[2] = now;
+    snprintf(f->name, sizeof(f->name), "%s", q->name);
+    f->type = q->type;
+}
 
 void json_string(struct json_object *o, const char *key, const char *value) {
     json_object_object_add(o,key,json_object_new_string(value ? value : ""));

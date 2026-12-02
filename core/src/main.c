@@ -27,6 +27,8 @@ static _Atomic bool stopping, reloading;
 static _Atomic int stop_signal;
 static pthread_rwlock_t hosts_lock=PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t cache_lock=PTHREAD_MUTEX_INITIALIZER;
+/* Guarded by cache_lock; allocated only after errors on an applied AI route. */
+static struct ai_failures *ai_failures[DNS_AI_PROFILE_COUNT];
 static pthread_mutex_t telemetry_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t health_lock=PTHREAD_MUTEX_INITIALIZER;
 static void signal_handler(int signal) {
@@ -427,7 +429,8 @@ static int route_exchange(struct configuration *c, const char *endpoint, uint8_t
     return result;
 }
 static int resolve(struct configuration *c, struct host_table *hosts,
-                   uint8_t *query, size_t size, uint8_t *answer, size_t capacity, size_t *length) {
+                   uint8_t *query, size_t size, uint8_t *answer, size_t capacity, size_t *length,
+                   bool client_query) {
     const char *rule, *excluded;
     c->request_deadline=dns_now_ms()+8000;
     if (c->attempts) json_object_put(c->attempts);
@@ -440,7 +443,8 @@ static int resolve(struct configuration *c, struct host_table *hosts,
     struct dns_question parsed;
     if (dns_question(query,size,&parsed) || dns_validate(query,size) || (dns_u16(query+2)&0xf800)) return -1;
     char endpoint[sizeof(c->upstream_copy)] = "";
-    bool group_route = false, auto_route = false;
+    bool group_route = false;
+    unsigned ai_profile = 0;
     pthread_rwlock_rdlock(&hosts_lock);
     const char *exclusion=hosts->local_disabled ? NULL : hosts_exclusion(hosts,parsed.name);
     if (exclusion) {
@@ -482,7 +486,8 @@ static int resolve(struct configuration *c, struct host_table *hosts,
         const char *url = hosts_route(hosts, parsed.name, &group);
         if (url) {
             group_route = true;
-            auto_route = hosts_metadata(hosts, group, 'a') != NULL;
+            const char *profile = hosts_metadata(hosts, group, 'a');
+            if (profile) ai_profile = dns_ai_profile(profile);
             snprintf(endpoint, sizeof(endpoint), "%s", url);
             snprintf(c->group_copy, sizeof(c->group_copy), "%s", group);
             c->last_group = c->group_copy;
@@ -504,7 +509,14 @@ static int resolve(struct configuration *c, struct host_table *hosts,
     if (group_route) {
         c->last_path = "group";
         if (!*endpoint) return -1;
-        result = route_exchange(c, endpoint, query, size, answer, length, auto_route);
+        result = route_exchange(c, endpoint, query, size, answer, length, ai_profile != 0);
+        if (client_query && ai_profile && ai_profile < DNS_AI_PROFILE_COUNT) {
+            pthread_mutex_lock(&cache_lock);
+            if (shared->generation == generation)
+                ai_note_reply(&ai_failures[ai_profile], &parsed,
+                              result ? -1 : dns_u16(answer + 2) & 15, dns_now_ms());
+            pthread_mutex_unlock(&cache_lock);
+        }
         goto done;
     }
     if (c->gateway_mode) {
@@ -765,12 +777,29 @@ static void handle_control(int listener,struct configuration *c,struct configura
         pthread_rwlock_rdlock(&hosts_lock);
         uint64_t profiles=hosts->local_disabled && !c->gateway_mode ? hosts->ai_profiles : 0;
         json_number(result,"profiles",profiles);
+        struct json_object *errors = json_object_new_object();
+        pthread_mutex_lock(&cache_lock);
+        uint64_t now = dns_now_ms();
         for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
             if (!(profiles & (UINT64_C(1) << i)) || !hosts->ai_routes[i]) continue;
             char key[12];
             snprintf(key, sizeof(key), "%u", i);
             json_string(result,key,hosts->ai_routes[i]);
+            const struct ai_failures *f = ai_failures[i];
+            if (!f) continue;
+            if (now - f->times[2] > 60000) {
+                free(ai_failures[i]);
+                ai_failures[i] = NULL;
+            } else if (ai_recent_failures(f, now)) {
+                struct json_object *sample = json_object_new_object();
+                json_string(sample, "name", f->name);
+                json_number(sample, "type", f->type);
+                json_number(sample, "at_ms", f->times[2]);
+                json_object_object_add(errors, key, sample);
+            }
         }
+        pthread_mutex_unlock(&cache_lock);
+        json_object_object_add(result, "errors", errors);
         pthread_rwlock_unlock(&hosts_lock);
     } else if (!strcmp(method,"GET") && !strcmp(target,"/ping")) {
         result=json_object_new_object();
@@ -803,7 +832,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
         if (status==200) {
             struct timespec start,end;
             clock_gettime(CLOCK_MONOTONIC,&start);
-            if (resolve(inspector,hosts,query,query_size,answer,DNS_MAX_PACKET,&answer_size)) {
+            if (resolve(inspector,hosts,query,query_size,answer,DNS_MAX_PACKET,&answer_size,false)) {
                 memcpy(answer,query,query_size);
                 dns_put16(answer+2,0x8182); answer_size=query_size;
             }
@@ -1120,7 +1149,7 @@ tcp_next:
         if (!job.query) continue;
         size_t response_size=0;
         uint64_t started=dns_now_ms();
-        if (resolve(config,pool->hosts,job.query,job.size,answer,DNS_MAX_PACKET,&response_size)) {
+        if (resolve(config,pool->hosts,job.query,job.size,answer,DNS_MAX_PACKET,&response_size,true)) {
             struct dns_question q;
             if (dns_question(job.query,job.size,&q)) {
                 memset(answer,0,12); dns_put16(answer,dns_u16(job.query));
@@ -1258,6 +1287,13 @@ int main(int argc,char **argv) {
                 pthread_rwlock_wrlock(&hosts_lock);
                 struct host_table old=hosts; hosts=replacement;
                 pthread_mutex_lock(&cache_lock);
+                for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+                    if (ai_failures[i] && (!old.ai_routes[i] || !hosts.ai_routes[i] ||
+                        strcmp(old.ai_routes[i], hosts.ai_routes[i]))) {
+                        free(ai_failures[i]);
+                        ai_failures[i] = NULL;
+                    }
+                }
                 cache_clear(&config->cache); config->generation++;
                 pthread_mutex_unlock(&cache_lock);
                 pthread_rwlock_unlock(&hosts_lock);
@@ -1321,6 +1357,7 @@ int main(int argc,char **argv) {
         pthread_join(workers[i].thread,NULL); free_clone(workers[i].config);
     }
     if (control_started) pthread_join(control_thread,NULL);
+    for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) free(ai_failures[i]);
     pthread_mutex_destroy(&pool.mutex); pthread_cond_destroy(&pool.ready);
     free_clone(inspector);
     close(udp); close(tcp); close(control); unlink(control_path); free(query); free(answer);

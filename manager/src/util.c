@@ -228,10 +228,84 @@ void m_path(struct manager *m, char out[4096], const char *name) {
   out[a] = '/';
   memcpy(out + a + 1, name, b + 1);
 }
+static int add_reference(J *object, const char *key, J *value) {
+  json_object_get(value);
+  int error = json_object_object_add(object, key, value);
+  if (error) json_object_put(value);
+  return error;
+}
+bool m_prepare_state(J *state) {
+  if (!json_object_is_type(state, json_type_object))
+    return false;
+  const char *fields[] = {"sources", "diagnostics", "selections", "history"};
+  for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
+    bool array = !strcmp(fields[i], "history");
+    J *value = NULL;
+    if (json_object_object_get_ex(state, fields[i], &value) && value) {
+      if (!json_object_is_type(value, array ? json_type_array : json_type_object))
+        return false;
+    } else {
+      value = array ? json_object_new_array() : json_object_new_object();
+      if (!value || json_object_object_add(state, fields[i], value)) {
+        json_object_put(value);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/* The scheduler needs source state, but diagnostic results and HOSTS history
+   are only consumed by detailed requests or a transaction. Keep their exact
+   JSON in the resident process without retaining thousands of JSON objects. */
+void m_pack_state(struct manager *m) {
+  if (!m->resident || m->packed_state)
+    return;
+  J *history = m_get(m->state, "history"), *diagnostics = m_get(m->state, "diagnostics");
+  if (!json_object_is_type(history, json_type_array) ||
+      !json_object_is_type(diagnostics, json_type_object) ||
+      (!json_object_array_length(history) && !json_object_object_length(diagnostics)))
+    return;
+  J *cold = json_object_new_object();
+  if (!cold) return;
+  if (!add_reference(cold, "history", history) &&
+      !add_reference(cold, "diagnostics", diagnostics)) {
+    const char *json = json_object_to_json_string_ext(cold, JSON_C_TO_STRING_PLAIN);
+    if (json && (m->packed_state = strdup(json))) {
+      json_object_object_del(m->state, "history");
+      json_object_object_del(m->state, "diagnostics");
+    }
+  }
+  json_object_put(cold);
+}
+void m_replace_state(struct manager *m, J *state) {
+  free(m->packed_state);
+  m->packed_state = NULL;
+  json_object_put(m->state);
+  m->state = state;
+  m_pack_state(m);
+}
+J *m_state_snapshot(struct manager *m) {
+  if (!m->packed_state)
+    return json_object_get(m->state);
+  J *state = m_json_parse(m->packed_state);
+  if (state) {
+    json_object_object_foreach(m->state, key, value) {
+      if (add_reference(state, key, value)) {
+        json_object_put(state);
+        return NULL;
+      }
+    }
+  }
+  return state;
+}
 int m_save(struct manager *m) {
   char p[4096];
   m_path(m, p, "state.json");
-  return m_json_save(p, m->state) ? m_error(m, "Не удалось сохранить состояние")
+  J *state = m_state_snapshot(m);
+  int failed = !state || m_json_save(p, state);
+  json_object_put(state);
+  return failed ? m_error(m, "Не удалось сохранить состояние")
                                   : 0;
 }
 bool m_id(const char *s) {
@@ -507,11 +581,13 @@ int m_exec(const char *path, char *const argv[], struct buffer *out,
   int status = 0;
   bool exited = false;
   char bytes[4096];
+  bool incomplete = false;
   while (!exited && dns_now_ms() < end && !m_manager_stopping()) {
     ssize_t n;
     while ((n = read(pipefd[0], bytes, sizeof(bytes))) > 0)
-      if (out && out->size < (32U << 20))
-        m_buffer(out, bytes, (size_t)n);
+      if (out && !incomplete &&
+          (out->size + (size_t)n > (32U << 20) || m_buffer(out, bytes, (size_t)n)))
+        incomplete = true;
     pid_t done = waitpid(pid, &status, WNOHANG);
     if (done == pid)
       exited = true;
@@ -530,10 +606,11 @@ int m_exec(const char *path, char *const argv[], struct buffer *out,
   }
   ssize_t n;
   while ((n = read(pipefd[0], bytes, sizeof(bytes))) > 0)
-    if (out && out->size < (32U << 20))
-      m_buffer(out, bytes, (size_t)n);
+    if (out && !incomplete &&
+        (out->size + (size_t)n > (32U << 20) || m_buffer(out, bytes, (size_t)n)))
+      incomplete = true;
   close(pipefd[0]);
-  return status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+  return !incomplete && status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 void m_query_parameter(const char *url, const char *key, char *out,
                        size_t cap) {

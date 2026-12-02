@@ -162,6 +162,9 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 	bootstrap := &dns.Server{PacketConn: bootstrapSocket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		answer := new(dns.Msg).SetReply(q)
 		address := "192.0.2.1"
+		if q.Question[0].Name == "ai-down.example.net." || q.Question[0].Name == "ai-new.example.net." {
+			address = "127.0.0.1"
+		}
 		if q.Question[0].Name == "clock.example.org." {
 			clockCalls.Add(1)
 			address = "9.9.9.9"
@@ -384,4 +387,60 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 		t.Fatalf("group failure was not reported: %+v", servers)
 	}
 	stop()
+
+	// A public-only AI upstream rejects the loopback bootstrap answer. Exercise
+	// the real client path and private control socket with query logging disabled.
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(dir, "config.json"), `{"query_log_enabled":false}`)
+	write(hosts, "# smartdns-disable-local\n# smartdns-group ws.chatgpt.com chat\n# smartdns-group-ai chat 1\n")
+	write(hosts+".dns-ai.json", `{"1":{"url":"https://ai-down.example.net/dns-query"}}`)
+	control, stop = launchNative(t, binary, config)
+	defer stop()
+	type sample struct {
+		Name string
+		Type int
+	}
+	profiles := func() (string, map[string]sample) {
+		t.Helper()
+		res, err := control.Get("http://localhost/ai-profiles")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var state struct {
+			URL    string `json:"1"`
+			Errors map[string]sample
+		}
+		if err := json.NewDecoder(res.Body).Decode(&state); err != nil || state.URL == "" {
+			t.Fatalf("invalid AI profile response %v: %+v", err, state)
+		}
+		return state.URL, state.Errors
+	}
+	for i := 1; i <= 3; i++ {
+		query("ws.chatgpt.com.", dns.RcodeServerFailure, "")
+		_, signals := profiles()
+		if i < 3 && len(signals) != 0 || i == 3 && signals["1"] != (sample{"ws.chatgpt.com", 1}) {
+			t.Fatalf("wrong AI failure signal after %d queries: %+v", i, signals)
+		}
+	}
+	write(hosts+".dns-ai.json", `{"1":{"url":"https://ai-new.example.net/dns-query"}}`)
+	response, err = control.Post("http://localhost/reload", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		url, signals := profiles()
+		if url == "https://ai-new.example.net/dns-query" && len(signals) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stale signal after route change: %s %+v", url, signals)
+		}
+	}
 }

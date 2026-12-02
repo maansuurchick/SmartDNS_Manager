@@ -2,7 +2,7 @@
 """Local-only build: no GitHub mutations or remote artifact uploads."""
 import argparse, hashlib, io, json, os, pathlib, shutil, subprocess, sys, tarfile, tempfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-VERSION='0.9.1'
+VERSION='0.9.2'
 DIST=ROOT/('dist-v'+VERSION); WORK=ROOT/'work'/'build'
 TARGETS={'keenetic':['arm64','mipsle','mips'],'openwrt':['arm64','armv7','mipsle','mips','amd64']}
 KEY = os.environ.get('SDM_RELEASE_SIGNING_KEY')

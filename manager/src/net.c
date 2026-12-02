@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -106,6 +107,8 @@ static const char *header_value(char *headers, const char *key, char *out,
   for (char *line = strstr(headers, "\r\n"); line;
        line = strstr(line, "\r\n")) {
     line += 2;
+    if (!*line || !strncmp(line, "\r\n", 2))
+      break;
     if (!strncasecmp(line, key, n) && line[n] == ':') {
       const char *start = line + n + 1;
       while (*start == ' ' || *start == '\t')
@@ -120,8 +123,6 @@ static const char *header_value(char *headers, const char *key, char *out,
       out[size] = 0;
       return out;
     }
-    if (!*line)
-      break;
   }
   return out;
 }
@@ -130,7 +131,8 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
   struct buffer raw = {0};
   char block[8192];
   size_t offset = 0, content = SIZE_MAX;
-  bool chunked = false;
+  size_t chunk_pos = 0, decoded = 0;
+  bool chunked = false, chunks_complete = false;
   J *headers = json_object_new_object();
   int result = -1;
   for (;;) {
@@ -150,6 +152,9 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
         continue;
       }
       offset = (size_t)(separator - raw.data) + 4;
+      chunk_pos = offset;
+      if (offset > 32768)
+        goto done;
       if (sscanf(raw.data, "HTTP/%*u.%*u %d", code) != 1)
         goto done;
       if (*code == 204)
@@ -185,61 +190,54 @@ static int http_receive(int fd, SSL *ssl, uint64_t end, struct buffer *body,
     if (!chunked && content != SIZE_MAX && raw.size - offset >= content)
       break;
     if (chunked) {
-      size_t pos = offset;
-      bool complete = false;
       for (;;) {
-        char *line = strstr(raw.data + pos, "\r\n");
+        char *start = raw.data + chunk_pos;
+        char *line = strstr(start, "\r\n");
         if (!line)
           break;
         char *last;
-        unsigned long size = strtoul(raw.data + pos, &last, 16);
-        if (last == raw.data + pos || size > limit)
+        unsigned long size = strtoul(start, &last, 16);
+        if (!isxdigit((unsigned char)*start) || last > line || size > limit - decoded)
           goto done;
         if (last != line && *last != ';')
           goto done;
-        pos = (size_t)(line - raw.data) + 2;
+        size_t pos = (size_t)(line - raw.data) + 2;
         if (!size) {
-          if (raw.size >= pos + 2)
-            complete = true;
+          /* A trailer section, even an empty one, ends with a blank line. */
+          chunks_complete = !strncmp(raw.data + pos, "\r\n", 2) ||
+                            strstr(raw.data + pos, "\r\n\r\n") != NULL;
           break;
         }
         if (pos + size + 2 > raw.size)
           break;
         if (memcmp(raw.data + pos + size, "\r\n", 2))
           goto done;
-        pos += size + 2;
+        memmove(raw.data + decoded, raw.data + pos, size);
+        decoded += size;
+        chunk_pos = pos + size + 2;
       }
-      if (complete)
+      if (chunks_complete)
         break;
     }
   }
-  if (!offset)
+  if (!offset || (chunked && !chunks_complete))
     goto done;
-  if (chunked) {
-    size_t pos = offset;
-    for (;;) {
-      char *last, *line = strstr(raw.data + pos, "\r\n");
-      if (!line)
-        goto done;
-      unsigned long n = strtoul(raw.data + pos, &last, 16);
-      if (last == raw.data + pos || n > limit)
-        goto done;
-      pos = (size_t)(line - raw.data) + 2;
-      if (!n)
-        break;
-      if (pos + n + 2 > raw.size || body->size + n > limit ||
-          m_buffer(body, raw.data + pos, n))
-        goto done;
-      pos += n + 2;
-    }
-  } else {
-    size_t n = raw.size - offset;
-    if (content != SIZE_MAX) {
+  {
+    size_t n = chunked ? decoded : raw.size - offset;
+    if (!chunked && content != SIZE_MAX) {
       if (n < content)
         goto done;
       n = content;
     }
-    if (n > limit || m_buffer(body, raw.data + offset, n))
+    if (n > limit || body->size > limit - n)
+      goto done;
+    if (!body->data) {
+      if (!chunked) memmove(raw.data, raw.data + offset, n);
+      raw.data[n] = 0;
+      raw.size = n;
+      *body = raw;
+      raw.data = NULL;
+    } else if (m_buffer(body, raw.data + (chunked ? 0 : offset), n))
       goto done;
   }
   result = 0;
@@ -458,6 +456,8 @@ int m_fetch(struct manager *m, const char *url, J *previous, bool force,
                     0, dns_now_ms() + 30000, 8U << 20))
     return -1;
   if (code == 304) {
+    if (force)
+      return m_error(m, "Источник вернул 304 на запрос полного файла");
     json_object_put(*metadata);
     *metadata = m_copy(previous);
     m_flag(*metadata, "unchanged", true);

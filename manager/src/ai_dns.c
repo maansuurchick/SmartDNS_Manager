@@ -16,8 +16,13 @@
 #define AI_MAX_CANDIDATES 128
 #define AI_CATALOG_LIMIT (48U << 10)
 #define AI_PROBE_MS 3500U
-#define AI_CANDIDATE_MS 12000U
+/* Each of the three services can need both the region and the web probe. */
+#define AI_CANDIDATE_MS (3U * 2U * AI_PROBE_MS)
 #define AI_SCAN_SECONDS 120U
+#define AI_HEALTH_SECONDS 300
+#define AI_RETRY_SECONDS 15
+#define AI_SEARCH_SECONDS 45
+#define AI_ALTERNATIVE_SECONDS 1800
 extern const unsigned char smartdns_ai_catalog[];
 extern const size_t smartdns_ai_catalog_size;
 
@@ -363,7 +368,11 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
     probe->reused += server->health.reused;
     probe->connect_ms += server->health.connect_ms;
     probe->latency += server->health.latency_ms;
-    if (dns_u16(wire + 2) & 15) continue;
+    unsigned rcode = dns_u16(wire + 2) & 15;
+    if (rcode) {
+      if (rcode == 2 || rcode == 5) probe->errors++;
+      continue;
+    }
     size_t pos = q.end;
     unsigned attempts = 0;
     for (unsigned i = 0; i < dns_u16(wire + 6) && attempts < 2; i++) {
@@ -388,11 +397,14 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
           result = http_evidence(kind, status, body.data ? body.data : "", challenge);
         }
         free(body.data);
-        if (result > outcomes[family]) outcomes[family] = result;
-        if (result == AI_CONFIRMED) {
-          outcomes[family] = result;
-          break;
+        if (result == AI_FAILED) {
+          probe->errors++;
+          if (dns_now_ms() >= deadline) probe->timeouts++;
         }
+        if (result == AI_BLOCKED) return AI_BLOCKED;
+        if (result > outcomes[family]) outcomes[family] = result;
+        /* A second address can land in a different region. */
+        if (kind == AI_WEB && result == AI_CONFIRMED) break;
       }
       pos += bytes;
     }
@@ -402,7 +414,8 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
 
 static bool candidate_score(struct manager *m, const char *url, unsigned profile,
                             const struct bootstrap_servers *boot, uint8_t *wire,
-                            struct ai_probe *probe) {
+                            struct ai_probe *probe, const struct dns_question *sample,
+                            bool current) {
   static const char *domains[] = {"chatgpt.com", "claude.ai", "gemini.google.com"};
   struct upstream server;
   memset(probe, 0, sizeof(*probe));
@@ -432,6 +445,17 @@ static bool candidate_score(struct manager *m, const char *url, unsigned profile
   }
   for (unsigned i = 0; i < 3; i++)
     if ((profile & (1U << i)) && probe->services[i] != AI_CONFIRMED) valid = false;
+  if (valid && sample) {
+    uint8_t q[512];
+    size_t n = dns_make_question(q, sample->name, sample->type, 0), length = 0;
+    valid = n && !upstream_exchange(&server, boot, NULL, q, n, wire, &length,
+                                    dns_now_ms() + AI_PROBE_MS) && length >= 12;
+    if (valid) {
+      unsigned rcode = dns_u16(wire + 2) & 15;
+      valid = rcode == 0 || (current && rcode == 3);
+    }
+    if (!valid) probe->errors++;
+  }
   upstream_free(&server);
   return valid;
 }
@@ -724,7 +748,8 @@ static uint64_t save_probe(J *history, const char *url, const struct ai_probe *p
 }
 
 static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
-               const struct bootstrap_servers *boot, uint8_t *wire) {
+               const struct bootstrap_servers *boot, uint8_t *wire,
+               const struct dns_question *sample) {
   struct ai_candidate current = { m_str(previous, "provider"), m_str(previous, "name"),
                                  m_str(previous, "url") };
   struct ai_candidate list[AI_MAX_CANDIDATES];
@@ -744,35 +769,42 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   const char *phase = "unavailable", *reason = "no_confirmed_endpoint";
   int64_t failures = m_int(previous, "failures");
   bool current_ok = false;
+  /* Leave time for the last candidate and for returning the new cursor to the parent. */
+  uint64_t last_start = dns_now_ms() + AI_SCAN_SECONDS * 1000U -
+                        AI_CANDIDATE_MS - AI_PROBE_MS - 5000U;
   if (*current.url) {
-    current_ok = candidate_score(m, current.url, profile, boot, wire, &probe);
+    current_ok = candidate_score(m, current.url, profile, boot, wire, &probe, sample, true);
     save_probe(history, current.url, &probe, profile, current_ok, now);
     if (current_ok) { phase = "ready"; reason = "reconfirmed"; }
-    else if (!failures) { phase = "retry"; reason = "checking_failure"; }
+    else if (!failures && !sample) { phase = "retry"; reason = "checking_failure"; }
   }
-  if (strcmp(phase, "retry") && count) {
-    unsigned budget = current_ok ? 1 : 8;
-    unsigned passes = *current.id && !current_ok ? 2 : 1;
+  int64_t next_alternative = m_int(previous, "next_alternative");
+  if (next_alternative > now + AI_ALTERNATIVE_SECONDS) next_alternative = 0;
+  if (strcmp(phase, "retry") && count && (!current_ok || next_alternative <= now)) {
+    unsigned budget = current_ok ? 1 : *current.url ? 4 : 8;
+    unsigned passes = *current.id ? 2 : 1;
+    if (current_ok) next_alternative = now + AI_ALTERNATIVE_SECONDS;
     for (unsigned pass = 0; pass < passes && budget; pass++) {
       uint64_t best = UINT64_MAX;
-      for (size_t i = 0; i < count && budget; i++) {
+      for (size_t i = 0; i < count && budget && dns_now_ms() < last_start; i++) {
         size_t index = (cursor + i) % count;
         struct ai_candidate candidate = list[index];
         bool same_provider = *current.id && !strcmp(current.id, candidate.id);
         int64_t until = m_int(m_get(history, candidate.url), "until");
         if ((passes == 2 && same_provider != (pass == 0)) ||
-            (current_ok && !same_provider) || !strcmp(candidate.url, current.url) ||
+            !strcmp(candidate.url, current.url) ||
             (until > now && until <= now + 1920) || !m_ai_route(candidate.url, profile))
           continue;
         budget--;
         next_cursor = (index + 1) % count;
-        bool ok = candidate_score(m, candidate.url, profile, boot, wire, &probe);
+        bool ok = candidate_score(m, candidate.url, profile, boot, wire, &probe, sample, false);
         uint64_t score = save_probe(history, candidate.url, &probe, profile, ok, now);
         if (!current_ok && ok && score < best) {
           phase = "ready";
           reason = same_provider ? "another_transport" : *current.url ? "another_provider" : "first_choice";
           best = score;
           selected = candidate;
+          if (*current.url) break;
         }
       }
       if (best != UINT64_MAX) break;
@@ -800,17 +832,29 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   else if (switched) m_text(result, "switch_reason", reason);
   m_add(result, "history", history);
   m_num(result, "cursor", (int64_t)next_cursor);
+  m_num(result, "next_alternative", next_alternative);
   m_num(result, "failures", ready ? 0 : failures < 2 ? failures + 1 : 2);
   json_timestamp(result, "checked", now);
-  m_num(result, "next", now + (ready ? 1800 : !strcmp(phase, "retry") ? 60 : 120));
+  m_num(result, "next", time(NULL) + (ready ? AI_HEALTH_SECONDS :
+        !strcmp(phase, "retry") ? AI_RETRY_SECONDS : AI_SEARCH_SECONDS));
   return result;
 }
 
 
 int m_ai_scan_main(int argc, char **argv) {
-  unsigned profile = argc == 5 ? dns_ai_profile(argv[4]) : 0;
+  unsigned profile = (argc == 5 || argc == 7) ? dns_ai_profile(argv[4]) : 0;
   if (!profile || profile >= DNS_AI_PROFILE_COUNT)
     return 2;
+  struct dns_question sample = {0};
+  if (argc == 7) {
+    char *end;
+    long type = strtol(argv[6], &end, 10);
+    uint8_t q[512];
+    if (*end || type <= 0 || type > UINT16_MAX ||
+        !dns_make_question(q, argv[5], (uint16_t)type, 0)) return 2;
+    snprintf(sample.name, sizeof(sample.name), "%s", argv[5]);
+    sample.type = (uint16_t)type;
+  }
   struct manager *m = calloc(1, sizeof(*m));
   uint8_t *wire = malloc(DNS_MAX_PACKET);
   if (!m || !wire) {
@@ -838,7 +882,8 @@ int m_ai_scan_main(int argc, char **argv) {
   int result = 1;
   if (!transport_init(*cafile ? cafile : NULL)) {
     J *state = read_small(m, AI_STATE), *catalog = catalog_load(m, false, false);
-    J *row = scan(m, profile, m_get(state, argv[4]), catalog, &boot, wire);
+    J *row = scan(m, profile, m_get(state, argv[4]), catalog, &boot, wire,
+                  argc == 7 ? &sample : NULL);
     puts(json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN));
     json_object_put(row);
     if (catalog) json_object_put(catalog);
@@ -967,6 +1012,8 @@ void m_ai_tick(struct manager *m) {
     state = NULL;
   }
   unsigned due = 0;
+  char sample_name[DNS_MAX_NAME] = "", sample_type[8] = "";
+  uint64_t clock_ms = dns_now_ms();
   int64_t earliest = INT64_MAX, now = time(NULL);
   bool reload = false;
   for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
@@ -978,10 +1025,18 @@ void m_ai_tick(struct manager *m) {
         strcmp(m_str(active, key), m_str(row, "url")))
       reload = true;
     int64_t next = m_int(row, "next");
-    if (next > now + 1800) next = 0;
+    if (next > now + AI_HEALTH_SECONDS) next = 0;
+    J *sample = m_get(m_get(active, "errors"), key);
+    if (strcmp(m_str(active, key), m_str(row, "url"))) sample = NULL;
+    uint64_t observed = (uint64_t)m_int(sample, "at_ms");
+    if (next > now && observed > m->ai_checked_ms[i] &&
+        clock_ms - m->ai_checked_ms[i] >= AI_RETRY_SECONDS * 1000U)
+      next = now;
     if (next <= now && next < earliest) {
       due = i;
       earliest = next;
+      snprintf(sample_name, sizeof(sample_name), "%s", m_str(sample, "name"));
+      snprintf(sample_type, sizeof(sample_type), "%u", (unsigned)(uint16_t)m_int(sample, "type"));
     }
   }
   if (active) json_object_put(active);
@@ -990,6 +1045,7 @@ void m_ai_tick(struct manager *m) {
     if (reply) json_object_put(reply);
   }
   m->ai_checking = due;
+  if (due) m->ai_checked_ms[due] = clock_ms;
   pthread_mutex_unlock(&m->lock);
   if (!due) {
     if (state) json_object_put(state);
@@ -997,7 +1053,8 @@ void m_ai_tick(struct manager *m) {
   }
   char key[12];
   snprintf(key, sizeof(key), "%u", due);
-  char *args[] = {"/proc/self/exe", "ai-dns-scan", m->dir, m->conf, key, NULL};
+  char *args[] = {"/proc/self/exe", "ai-dns-scan", m->dir, m->conf, key,
+                  *sample_name ? sample_name : NULL, sample_type, NULL};
   struct buffer output = {0};
   int failed = m_exec(args[0], args, &output, AI_SCAN_SECONDS);
   J *row = !failed && output.data ? m_json_parse(output.data) : NULL;
@@ -1011,7 +1068,7 @@ void m_ai_tick(struct manager *m) {
       if (!row) row = json_object_new_object();
       m_text(row, "phase", "unavailable");
       json_timestamp(row, "checked", time(NULL));
-      m_num(row, "next", time(NULL) + 120);
+      m_num(row, "next", time(NULL) + AI_RETRY_SECONDS);
     }
     bool changed = strcmp(m_str(m_get(state, key), "url"), m_str(row, "url")) != 0;
     m_add(state, key, row);

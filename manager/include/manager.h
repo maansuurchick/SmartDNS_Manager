@@ -21,6 +21,7 @@ struct manager {
   char dir[4096], conf[4096], init[4096], address[320], platform[64],
       listen[320];
   J *config, *state;
+  char *packed_state;
   pthread_mutex_t lock;
   _Atomic bool stop;
   uint64_t started;
@@ -33,6 +34,7 @@ struct manager {
   int domains, wildcards, ips;
   unsigned ai_checking;
   uint64_t ai_applied;
+  uint64_t ai_checked_ms[DNS_AI_PROFILE_COUNT];
   bool ai_polled;
   char marker[DNS_MAX_NAME];
 };
@@ -71,6 +73,10 @@ J *m_json_file(const char *);
 J *m_json_parse(const char *);
 void m_path(struct manager *, char[4096], const char *);
 int m_save(struct manager *);
+void m_replace_state(struct manager *, J *);
+bool m_prepare_state(J *);
+void m_pack_state(struct manager *);
+J *m_state_snapshot(struct manager *);
 bool m_id(const char *);
 bool m_domain(char *);
 int m_lower_utf8(const char *, char *, size_t);

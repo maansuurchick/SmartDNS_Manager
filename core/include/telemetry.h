@@ -8,6 +8,13 @@ struct telemetry_bucket {
     time_t minute;
     uint64_t total, local, cache, remote, errors;
 };
+struct ai_failures {
+    uint64_t times[3];
+    char name[DNS_MAX_NAME];
+    uint16_t type;
+};
+void ai_note_reply(struct ai_failures **, const struct dns_question *, int, uint64_t);
+bool ai_recent_failures(const struct ai_failures *, uint64_t);
 struct telemetry {
     struct json_object *events[512];
     struct telemetry_bucket buckets[1440];

@@ -24,6 +24,13 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
  d=pathlib.Path(directory);data=d/'data';conf=d/'dns.conf';pid=d/'dns.pid';init=d/'service';dns_port,web_port=port(),port();base=f'http://127.0.0.1:{web_port}'
  subprocess.run([BINARY,'init','--data',str(data)],env=ENV,check=True)
  cfg=json.loads((data/'config.json').read_text());cfg['auto_update']=False;(data/'config.json').write_text(json.dumps(cfg))
+ state_path=data/'state.json'
+ state=json.loads(state_path.read_text())
+ state_path.write_text(json.dumps({**state,'history':{}}))
+ invalid_state=subprocess.run([BINARY,'serve','--data',str(data)],env=ENV,capture_output=True,timeout=5)
+ assert invalid_state.returncode==1 and b'state.json' in invalid_state.stderr
+ state['diagnostics']=None
+ state_path.write_text(json.dumps(state))
  conf.write_text(f'listen 127.0.0.1:{dns_port}\nhosts {data}/active.hosts\nupstream https://127.0.0.1:9/dns-query\ncache_size 256\n')
  init.write_text('#!/bin/sh\ncase "$1" in\nstart) '+shlex.quote(BINARY)+' dns -c '+shlex.quote(str(conf))+' > '+shlex.quote(str(d/'dns-restarts.log'))+' 2>&1 < /dev/null & echo $! > '+shlex.quote(str(pid))+'; sleep 1;;\nstop) if [ -f '+shlex.quote(str(pid))+' ]; then kill -TERM "$(cat '+shlex.quote(str(pid))+')" 2>/dev/null || true; sleep 1; fi;;\nrestart) "$0" stop; "$0" start;;\nesac\n');init.chmod(0o755)
  logs=[];children=[]
@@ -39,6 +46,9 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    time.sleep(.05)
   else:raise AssertionError('panel not ready')
   assert status['dns_ok'] and status['dns_running'] and status['version']==VERSION,status
+  assert request(base,'/api/status?summary=1')['state'] == {
+      k:status['state'][k] for k in ('last_error','pending','applied')}
+  request(base,'/api/unknown',expected=404)
   page = request(base,'/',raw=True)
   assert b'{{MANAGER_VERSION}}' not in page
   compressed = request(base,'/',raw=True,headers={'Accept-Encoding':'br, gzip;q=1.0'})
@@ -160,6 +170,14 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   # Every source, import and active snapshot remains available across a panel restart.
   panel=launch('serve','--data',data,'--dns-config',conf,'--dns-init',init,'--listen',f'127.0.0.1:{web_port}');time.sleep(.2)
   assert request(base,'/api/records')['total']==4
+  persisted=json.loads((data/'state.json').read_text())
+  assert persisted['history']
+  detailed=request(base,'/api/status')
+  assert detailed['state']['history']==persisted['history']
+  assert 'history' not in request(base,'/api/status?summary=1')['state']
+  request(base,'/api/config','PUT',request(base,'/api/config'))
+  saved=json.loads((data/'state.json').read_text())
+  assert all(saved[key]==persisted[key] for key in ('history','diagnostics'))
   print('C11 panel: assets, subscriptions, groups, IPv4/IPv6, diagnostics, snapshots, rollback guards, service controls, restart and independent DNS passed',flush=True)
  finally:
   for child in children:

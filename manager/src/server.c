@@ -545,12 +545,10 @@ int manager_main(int argc, char **argv) {
     }
     m->state = empty_state();
   }
-  const char *objects[] = {"sources", "diagnostics", "selections"};
-  for (size_t i = 0; i < 3; i++)
-    if (!m_get(m->state, objects[i]))
-      m_add(m->state, objects[i], json_object_new_object());
-  if (!m_get(m->state, "history"))
-    m_add(m->state, "history", json_object_new_array());
+  if (!m_prepare_state(m->state)) {
+    m_error(m, "Повреждена структура state.json");
+    goto done;
+  }
   pthread_mutex_init(&m->lock, NULL);
   if (!strcmp(mode, "init")) {
     m_path(m, path, "active.hosts");
@@ -624,6 +622,7 @@ int manager_main(int argc, char **argv) {
     goto done;
   }
   m->resident = true;
+  m_pack_state(m);
   result = serve(m);
   transport_cleanup();
 done:
@@ -636,6 +635,7 @@ done:
     json_object_put(m->config);
   if (m->state)
     json_object_put(m->state);
+  free(m->packed_state);
   free(m);
   return result ? 1 : 0;
 }

@@ -456,6 +456,17 @@ int m_recover(struct manager *m) {
   J *s = m_json_file(path);
   if (!s)
     return m_error(m, "Повреждён журнал незавершённой операции");
+  if (m->packed_state) {
+    J *state = m_state_snapshot(m);
+    if (!state) {
+      json_object_put(s);
+      return m_error(m, "Не удалось прочитать историю для восстановления");
+    }
+    json_object_put(m->state);
+    m->state = state;
+    free(m->packed_state);
+    m->packed_state = NULL;
+  }
   int r = restore_files(m, s, true);
   json_object_put(s);
   if (!r) {
@@ -464,6 +475,7 @@ int m_recover(struct manager *m) {
     if (!r)
       unlink(path);
   }
+  m_pack_state(m);
   return r;
 }
 int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
@@ -637,6 +649,33 @@ time_t m_next_source_check(J *config, J *source, J *state) {
   time_t success = failures ? 0 : source_time(m_str(state, "success"));
   return (success ? success : checked) + minutes * 60;
 }
+static int fetch_hosts(struct manager *m, const char *url, J *previous, bool force,
+                       struct buffer *data, J **meta, bool *cached_copy) {
+  int error = m_fetch(m, url, previous, force, data, meta);
+  if (error || data->data)
+    return error;
+  /* A 304 validates the remote version, not the file still on the router. */
+  const char *hash = m_str(previous, "sha256");
+  if (strlen(hash) == 64 && strspn(hash, "0123456789abcdef") == 64) {
+    char rel[96], path[4096];
+    snprintf(rel, sizeof(rel), "cache/%s.hosts", hash);
+    m_path(m, path, rel);
+    data->data = m_read(path, 8 << 20, &data->size);
+    if (data->data) {
+      char actual[65];
+      m_hash(data->data, data->size, actual);
+      if (!strcmp(actual, hash)) {
+        *cached_copy = true;
+        return 0;
+      }
+    }
+  }
+  free(data->data);
+  *data = (struct buffer){0};
+  json_object_put(*meta);
+  *meta = NULL;
+  return m_fetch(m, url, previous, true, data, meta);
+}
 int m_update(struct manager *m, bool force, const char *id, bool apply) {
   if (m->resident) {
     char executable[4096];
@@ -655,9 +694,8 @@ int m_update(struct manager *m, bool force, const char *id, bool apply) {
     char path[4096];
     m_path(m, path, "state.json");
     J *state = m_json_file(path);
-    if (state && json_object_is_type(state, json_type_object)) {
-      json_object_put(m->state);
-      m->state = state;
+    if (m_prepare_state(state)) {
+      m_replace_state(m, state);
     } else {
       if (state)
         json_object_put(state);
@@ -702,6 +740,7 @@ int m_update(struct manager *m, bool force, const char *id, bool apply) {
     struct buffer data = {0};
     J *meta = NULL;
     int error = 0;
+    bool cached_copy = false;
     if (!strncmp(url, "local:", 6)) {
       if (!m_id(url + 6))
         error = m_error(m, "Неверный ID файла");
@@ -721,21 +760,8 @@ int m_update(struct manager *m, bool force, const char *id, bool apply) {
         }
       }
     } else
-      error = m_fetch(m, url, st, force, &data, &meta);
+      error = fetch_hosts(m, url, st, force, &data, &meta, &cached_copy);
     bool unchanged = meta && m_bool(meta, "unchanged");
-    if (!error && !data.data) {
-      const char *hash = m_str(st, "sha256");
-      if (strlen(hash) != 64 || strspn(hash, "0123456789abcdef") != 64)
-        error = m_error(m, "304 без рабочей локальной версии");
-      else {
-        char rel[96], path[4096];
-        snprintf(rel, sizeof(rel), "cache/%s.hosts", hash);
-        m_path(m, path, rel);
-        data.data = m_read(path, 8 << 20, &data.size);
-        if (!data.data)
-          error = m_error(m, "Локальный кэш не найден");
-      }
-    }
     J *parsed =
         !error ? m_parse_hosts(m, data.data, data.size,
                                m_bool(m->config, "allow_special"), NULL, NULL)
@@ -747,7 +773,7 @@ int m_update(struct manager *m, bool force, const char *id, bool apply) {
       char rel[96], path[4096];
       snprintf(rel, sizeof(rel), "cache/%s.hosts", hash);
       m_path(m, path, rel);
-      if (m_write(path, data.data, data.size))
+      if (!cached_copy && m_write(path, data.data, data.size))
         error = m_error(m, "Не удалось сохранить источник");
       else {
         const char *fields[] = {"etag", "last_modified", "sha256"};

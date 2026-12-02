@@ -105,9 +105,8 @@ int m_remote_task(struct manager *m, const char *method, const char *target,
     json_object_put(config);
   m_path(m, file, "state.json");
   J *state = m_json_file(file);
-  if (state && json_object_is_type(state, json_type_object)) {
-    json_object_put(m->state);
-    m->state = state;
+  if (m_prepare_state(state)) {
+    m_replace_state(m, state);
   } else if (state)
     json_object_put(state);
   if (header) {
