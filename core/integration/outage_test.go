@@ -45,6 +45,13 @@ func TestProfileOutageRecovery(t *testing.T) {
 			return
 		}
 		requests[i].Add(1)
+		switch q.Question[0].Name {
+		case "slow.chat.test.":
+			time.Sleep(1900 * time.Millisecond)
+		case "silent.chat.test.":
+			<-r.Context().Done()
+			return
+		}
 		if q.Question[0].Name == "recover.chat.test." {
 			groupStarted <- struct{}{}
 			select {
@@ -69,6 +76,14 @@ func TestProfileOutageRecovery(t *testing.T) {
 		reply := new(dns.Msg).SetReply(q)
 		reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name,
 			Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
+		switch q.Question[0].Name {
+		case "denied.chat.test.", "denied.ordinary.test.":
+			reply.SetRcode(q, dns.RcodeRefused)
+			reply.Answer = nil
+		case "broken.gem.test.":
+			reply.SetRcode(q, dns.RcodeServerFailure)
+			reply.Answer = nil
+		}
 		wire, _ = reply.Pack()
 		w.Header().Set("Content-Type", "application/dns-message")
 		w.Write(wire)
@@ -105,13 +120,20 @@ func TestProfileOutageRecovery(t *testing.T) {
 	if lookup("cached.test") != dns.RcodeSuccess {
 		t.Fatal("warm-up failed")
 	}
+	counts := func() [3]int64 { return [3]int64{requests[0].Load(), requests[1].Load(), requests[2].Load()} }
+	beforeReplies := counts()
+	if got := lookup("denied.ordinary.test"); got != dns.RcodeRefused || counts() != [3]int64{
+		beforeReplies[0] + 1, beforeReplies[1] + 1, beforeReplies[2] + 1,
+	} {
+		t.Fatalf("ordinary failover: rcode=%d, exchanges %v -> %v", got, beforeReplies, counts())
+	}
+	beforeOutage := counts()
 	offline.Store(true)
 	if lookup("outage.test") != dns.RcodeServerFailure || lookup("confirm.test") != dns.RcodeServerFailure {
 		t.Fatal("expected a transport failure")
 	}
-	counts := func() [3]int64 { return [3]int64{requests[0].Load(), requests[1].Load(), requests[2].Load()} }
 	before := counts()
-	if before[0] < 2 || before[1] == 0 || before[2] == 0 {
+	if before[0] <= beforeOutage[0] || before[1] <= beforeOutage[1] || before[2] <= beforeOutage[2] {
 		t.Fatalf("incomplete initial failover: %v", before)
 	}
 	burst := func(t *testing.T, suffixes ...string) {
@@ -127,8 +149,9 @@ func TestProfileOutageRecovery(t *testing.T) {
 		}
 	}
 	burst(t, "test")
-	if lookup("local.test") != dns.RcodeSuccess || lookup("cached.test") != dns.RcodeSuccess || counts() != before {
-		t.Fatalf("local/cache resolution or storm suppression failed: %v -> %v", before, counts())
+	localCode, cachedCode := lookup("local.test"), lookup("cached.test")
+	if after := counts(); localCode != dns.RcodeSuccess || cachedCode != dns.RcodeSuccess || after != before {
+		t.Fatalf("outage: local rcode=%d, cached rcode=%d, exchanges %v -> %v", localCode, cachedCode, before, after)
 	}
 	reserveReady.Store(true)
 	for i := range requests {
@@ -207,8 +230,31 @@ func TestProfileOutageRecovery(t *testing.T) {
 			}
 		}
 		offline.Store(false)
+		// The first client exchange has a cold group connection and one IP.
+		// A delayed reply should use the group's budget, still bounded at 4s.
+		client := &dns.Client{Timeout: 6 * time.Second}
+		delayed, _, err := client.Exchange(new(dns.Msg).SetQuestion("slow.chat.test.", dns.TypeA), address)
+		if err != nil || delayed.Rcode != dns.RcodeSuccess || len(delayed.Answer) != 1 {
+			t.Fatalf("slow group reply: %v, %v", delayed, err)
+		}
 		if lookup("warm.chat.test") != dns.RcodeSuccess {
 			t.Fatal("group warm-up failed")
+		}
+		beforeReplies := counts()
+		for _, tc := range []struct {
+			name string
+			code int
+		}{
+			{"denied.chat.test", dns.RcodeRefused},
+			{"broken.gem.test", dns.RcodeServerFailure},
+			{"healthy.gem.test", dns.RcodeSuccess},
+		} {
+			if got := lookup(tc.name); got != tc.code {
+				t.Fatalf("%s: got %d, want %d", tc.name, got, tc.code)
+			}
+		}
+		if got := counts(); got != [3]int64{beforeReplies[0] + 3, beforeReplies[1], beforeReplies[2]} {
+			t.Fatalf("group DNS replies triggered retries or failover: %v -> %v", beforeReplies, got)
 		}
 		offline.Store(true)
 		if lookup("fail.chat.test") != dns.RcodeServerFailure || lookup("fail.gem.test") != dns.RcodeServerFailure {
@@ -238,6 +284,10 @@ func TestProfileOutageRecovery(t *testing.T) {
 		}
 		if lookup("restored.gem.test") != dns.RcodeSuccess || lookup("restored.chat.test") != dns.RcodeSuccess {
 			t.Fatal("both groups must resume immediately")
+		}
+		reply, elapsed, err := client.Exchange(new(dns.Msg).SetQuestion("silent.chat.test.", dns.TypeA), address)
+		if err != nil || reply.Rcode != dns.RcodeServerFailure || elapsed < 3500*time.Millisecond || elapsed > 5500*time.Millisecond {
+			t.Fatalf("silent resolver: %v after %v, %v", reply, elapsed, err)
 		}
 	})
 }

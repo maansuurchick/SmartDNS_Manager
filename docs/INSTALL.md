@@ -37,7 +37,7 @@ ARMv7 использует VFPv3-D16, без требования NEON. MIPS —
 
 ## Автономная установка
 
-Скачайте [автономный ZIP 0.9.4](https://github.com/shurshick/SmartDNS_Manager/releases/download/v0.9.4/SmartDNS-Manager-v0.9.4-offline.zip), распакуйте и передайте всю папку на роутер, например в `/tmp/smartdns-kit`.
+Скачайте архив `SmartDNS-Manager-…-offline.zip` из [последнего выпуска](https://github.com/shurshick/SmartDNS_Manager/releases/latest), распакуйте и передайте всю папку на роутер, например в `/tmp/smartdns-kit`.
 
 ```sh
 cd /tmp/smartdns-kit

@@ -142,13 +142,19 @@ static int socket_exact(int fd, uint8_t *data, size_t length, bool write, uint64
     }
     return 0;
 }
-static bool valid_response(const uint8_t *q, size_t qsize, const uint8_t *r, size_t rsize) {
+static bool matching_response(const uint8_t *q, size_t qsize, const uint8_t *r, size_t rsize) {
     struct dns_question a, b;
     return !dns_question(q, qsize, &a) && !dns_question(r, rsize, &b) && !dns_validate(r,rsize) &&
         dns_u16(q) == dns_u16(r) && (dns_u16(r+2) & 0x8000) &&
         (dns_u16(q+2)&0x7800)==(dns_u16(r+2)&0x7800) &&
-        a.type == b.type && a.class_id == b.class_id && !strcmp(a.name,b.name) &&
-        (dns_u16(r+2)&15) != 2 && (dns_u16(r+2)&15) != 5;
+        a.type == b.type && a.class_id == b.class_id && !strcmp(a.name,b.name);
+}
+static bool dns_error_reply(const uint8_t *reply) {
+    unsigned code=dns_u16(reply+2)&15;
+    return code==2 || code==5;
+}
+static bool valid_response(const uint8_t *q, size_t qsize, const uint8_t *r, size_t rsize) {
+    return matching_response(q,qsize,r,rsize) && !dns_error_reply(r);
 }
 static int bootstrap_tcp(const char *server, const uint8_t *query, size_t length,
                          uint8_t *answer, size_t *size, uint64_t deadline) {
@@ -411,10 +417,18 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
     uint8_t *wire=malloc(DNS_MAX_PACKET);
     char found[16][INET6_ADDRSTRLEN]; size_t count=0;
     uint32_t ttl=300; bool answered[2]={false,false};
-    while (wire && used && dns_now_ms()<expires) {
-        int wait=(int)(expires-dns_now_ms());
-        if (poll(fds,(nfds_t)used,wait)<=0) break;
+    size_t pending=used;
+    while (wire && pending) {
+        uint64_t current=dns_now_ms();
+        if (current>=expires) break;
+        int ready=poll(fds,(nfds_t)used,(int)(expires-current));
+        if (ready<0 && errno==EINTR) continue;
+        if (ready<=0) break;
         for (size_t i=0;i<used;i++) {
+            if (fds[i].revents&(POLLERR|POLLHUP|POLLNVAL)) {
+                close(fds[i].fd); fds[i].fd=-1; pending--;
+                continue;
+            }
             if (!(fds[i].revents&POLLIN)) continue;
             ssize_t n=recv(fds[i].fd,wire,DNS_MAX_PACKET,0);
             if (n<12) continue;
@@ -429,7 +443,7 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
         if (answered[0] && answered[1]) break;
         if (count && expires>dns_now_ms()+200) expires=dns_now_ms()+200;
     }
-    for (size_t i=0;i<used;i++) close(fds[i].fd);
+    for (size_t i=0;i<used;i++) if (fds[i].fd>=0) close(fds[i].fd);
     if (wire && !count) {
         for (unsigned family=0;family<2 && dns_now_ms()<deadline;family++) {
             for(size_t i=0;i<boot->count && dns_now_ms()<deadline;i++) {
@@ -491,7 +505,7 @@ static void *race_address(void *opaque) {
     cancellation_fd=attempt->cancel[0];
     attempt->result=exchange_address(&attempt->connection,attempt->connection.addresses[attempt->index],
         attempt->query,attempt->query_size,attempt->answer,&attempt->answer_size,attempt->deadline);
-    if (!attempt->result && !valid_response(attempt->query,attempt->query_size,attempt->answer,attempt->answer_size))
+    if (!attempt->result && !matching_response(attempt->query,attempt->query_size,attempt->answer,attempt->answer_size))
         attempt->result=-1;
     pthread_mutex_lock(&attempt->race->mutex);
     attempt->done=true;
@@ -571,6 +585,14 @@ done:
     free(race); return winner>=0 ? 0 : -1;
 }
 
+/* Leave time for another IP if one remains. On the final address (or final
+ * IPv4/IPv6 pair), TCP, TLS and the DNS reply share the caller's deadline. */
+static uint64_t address_deadline(uint64_t deadline,size_t alternatives) {
+    if (!alternatives) return deadline;
+    uint64_t slice=dns_now_ms()+1500;
+    return slice<deadline ? slice : deadline;
+}
+
 int upstream_exchange(struct upstream *s,const struct bootstrap_servers *bootstrap,
                       const char *cafile,const uint8_t *query,size_t length,
                       uint8_t answer[DNS_MAX_PACKET],size_t *answer_length,uint64_t deadline) {
@@ -588,33 +610,34 @@ int upstream_exchange(struct upstream *s,const struct bootstrap_servers *bootstr
             result=quic_exchange(s,s->addresses[0],query,length,answer,answer_length,deadline);
         else if (s->protocol==DNS_DOT) result=dot_exchange(s,query,length,answer,answer_length,deadline);
         else result=doh_exchange(s,query,length,answer,answer_length,deadline);
-        if (!result && valid_response(query,length,answer,*answer_length)) {
+        if (!result && matching_response(query,length,answer,*answer_length)) {
             s->health.reused=s->health.connect_ms==0;
             goto done;
         }
         upstream_disconnect(s);
         result=-1;
     }
-    if (lookup_addresses(s,bootstrap,deadline)) goto done;
+    if (dns_now_ms()>=deadline || lookup_addresses(s,bootstrap,deadline) || dns_now_ms()>=deadline) goto done;
     size_t v4=SIZE_MAX,v6=SIZE_MAX;
     for (size_t i=0;i<s->address_count;i++) {
         if (strchr(s->addresses[i],':')) { if (v6==SIZE_MAX) v6=i; }
         else if (v4==SIZE_MAX) v4=i;
     }
     bool dual=v4!=SIZE_MAX && v6!=SIZE_MAX;
+    size_t remaining=s->address_count;
     if (dual) {
-        uint64_t attempt=dns_now_ms()+1500;
-        if (attempt>deadline) attempt=deadline;
+        remaining-=2;
+        uint64_t attempt=address_deadline(deadline,remaining);
         result=race_families(s,v4,v6,query,length,answer,answer_length,attempt);
         if (!result) goto done;
         s->health.timed_out |= dns_now_ms()>=attempt;
     }
     for (size_t i=0;i<s->address_count && dns_now_ms()<deadline;i++) {
         if (dual && (i==v4 || i==v6)) continue;
-        uint64_t attempt=dns_now_ms()+1500;
-        if (attempt>deadline) attempt=deadline;
+        remaining--;
+        uint64_t attempt=address_deadline(deadline,remaining);
         result=exchange_address(s,s->addresses[i],query,length,answer,answer_length,attempt);
-        if (!result && valid_response(query,length,answer,*answer_length)) {
+        if (!result && matching_response(query,length,answer,*answer_length)) {
             if (i) {
                 char preferred[INET6_ADDRSTRLEN]; strcpy(preferred,s->addresses[i]);
                 strcpy(s->addresses[i],s->addresses[0]); strcpy(s->addresses[0],preferred);
@@ -633,5 +656,5 @@ done:
     if (s->health.timed_out) s->health.timeouts++;
     if (result) { s->health.failures++; s->health.last_failure=s->health.checked; }
     else s->health.last_success=s->health.checked;
-    return result;
+    return !result && dns_error_reply(answer) ? UPSTREAM_DNS_ERROR : result;
 }

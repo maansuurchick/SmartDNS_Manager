@@ -355,6 +355,11 @@ static void record_health(struct upstream_health *target,const struct upstream_h
 }
 enum { GROUP_DEFERRED = -2 };
 
+static const char *exchange_error(int result,const uint8_t *answer) {
+    if (result==UPSTREAM_DNS_ERROR) return (dns_u16(answer+2)&15)==5 ? "REFUSED" : "SERVFAIL";
+    return result ? "DNS exchange failed" : "";
+}
+
 /* Client requests and periodic checks compete for the same recovery slot.
  * The table can be replaced during I/O; never keep an entry pointer across it. */
 static int group_server_exchange(struct configuration *c,struct upstream *server,uint64_t revision,
@@ -382,7 +387,7 @@ static int group_server_exchange(struct configuration *c,struct upstream *server
         bool previous_failure=entry->status.failed;
         record_health(&entry->status,&server->health);
         if (recovery || !entry->retry_after) {
-            if (!result) entry->retry_after=0;
+            if (!result || result==UPSTREAM_DNS_ERROR) entry->retry_after=0;
             else if (recovery || previous_failure) entry->retry_after=dns_now_ms()+2000;
         }
     }
@@ -428,16 +433,17 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
         order[0]=only;
         count=1;
     }
+    int result=-1;
     for (size_t position=0;position<count && dns_now_ms()<deadline;position++) {
         size_t i=order[position];
         uint64_t attempt_deadline=deadline;
         if (position+1<count && deadline>dns_now_ms()+2000) attempt_deadline=dns_now_ms()+2000;
-        int result=upstream_exchange(&servers[i],&boot,*c->cafile ? c->cafile : NULL,
+        result=upstream_exchange(&servers[i],&boot,*c->cafile ? c->cafile : NULL,
                                      query,size,answer,length,attempt_deadline);
         struct json_object *attempt=json_object_new_object();
         json_string(attempt,"server",servers[i].url);
         json_string(attempt,"state",result ? "error" : "success");
-        json_string(attempt,"error",result ? "DNS exchange failed" : "");
+        json_string(attempt,"error",exchange_error(result,answer));
         json_number(attempt,"milliseconds",servers[i].health.latency_ms);
         if (c->attempts) json_object_array_add(c->attempts,attempt);
         else json_object_put(attempt);
@@ -450,9 +456,10 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
                 select_server(shared,servers==c->fallbacks,SIZE_MAX,dns_now_ms());
             pthread_mutex_unlock(&health_lock);
         }
-        if (!result) { c->last_upstream=servers[i].url; return 0; }
+        c->last_upstream=servers[i].url;
+        if (!result) break;
     }
-    return -1;
+    return result;
 }
 
 /* A failed exchange for one name isn't enough to pause a profile while it
@@ -497,7 +504,7 @@ static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,u
     }
     pthread_mutex_lock(&health_lock);
     if (recovering) root->recovery_inflight=false;
-    if (!result) {
+    if (!result || result==UPSTREAM_DNS_ERROR) {
         root->retry_after=0;
         root->recovery_cursor=0;
         root->previous_profile_failure=false;
@@ -512,7 +519,7 @@ static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,u
         root->previous_profile_failure=all_failed;
     }
     pthread_mutex_unlock(&health_lock);
-    return result;
+    return result==UPSTREAM_DNS_ERROR ? 0 : result;
 }
 static int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query,
                           size_t size, uint8_t *answer, size_t *length, bool public_only) {
@@ -540,11 +547,12 @@ static int route_exchange(struct configuration *c, const char *endpoint, uint8_t
         struct json_object *attempt = json_object_new_object();
         json_string(attempt, "server", server->url);
         json_string(attempt, "state", result ? "error" : "success");
-        json_string(attempt, "error", result ? "DNS exchange failed" : "");
+        json_string(attempt, "error", exchange_error(result,answer));
         json_number(attempt, "milliseconds", server->health.latency_ms);
         json_object_array_add(c->attempts, attempt);
     }
-    return result;
+    /* Return the assigned resolver's DNS reply to the client and AI monitor. */
+    return result==UPSTREAM_DNS_ERROR ? 0 : result;
 }
 static int resolve(struct configuration *c, struct host_table *hosts,
                    uint8_t *query, size_t size, uint8_t *answer, size_t capacity, size_t *length,

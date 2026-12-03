@@ -46,6 +46,9 @@ SSL_CTX *transport_tls_context(void);
 uint64_t dns_now_ms(void);
 int dns_wait(int fd, short events, uint64_t deadline);
 bool dns_cancelled(void);
+/* A validated SERVFAIL/REFUSED reply is available in answer. Other nonzero
+ * returns denote a failed transport or invalid packet, with no usable reply. */
+enum { UPSTREAM_DNS_ERROR = 1 };
 int upstream_exchange(struct upstream *server, const struct bootstrap_servers *bootstrap,
                       const char *cafile, const uint8_t *query, size_t length,
                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length,
