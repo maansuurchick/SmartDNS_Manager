@@ -96,19 +96,21 @@ int m_remote_task(struct manager *m, const char *method, const char *target,
     header_size = (size_t)(newline - output.data) + 1;
   }
   char file[4096];
-  m_path(m, file, "config.json");
-  J *config = m_json_file(file);
-  if (config && !m_validate(m, config)) {
-    json_object_put(m->config);
-    m->config = config;
-  } else if (config)
-    json_object_put(config);
-  m_path(m, file, "state.json");
-  J *state = m_json_file(file);
-  if (m_prepare_state(state)) {
-    m_replace_state(m, state);
-  } else if (state)
-    json_object_put(state);
+  if (strcmp(method, "GET")) {
+    m_path(m, file, "config.json");
+    J *config = m_json_file(file);
+    if (config && !m_validate(m, config)) {
+      json_object_put(m->config);
+      m->config = config;
+    } else if (config)
+      json_object_put(config);
+    m_path(m, file, "state.json");
+    J *state = m_json_file(file);
+    if (m_prepare_state(state)) {
+      m_replace_state(m, state);
+    } else if (state)
+      json_object_put(state);
+  }
   if (header) {
     result->status = (int)m_int(header, "status");
     snprintf(result->mime, sizeof(result->mime), "%s", m_str(header, "type"));

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* No router/filesystem/network mutations: exercise the installer's real flow. */
+#define m_exec_env fake_exec_env
 #define m_exec fake_exec
 #define m_dns fake_dns
 #define access fake_access
@@ -7,6 +8,7 @@
 #define freeifaddrs fake_freeifaddrs
 #include "../../manager/src/install.c"
 #undef m_exec
+#undef m_exec_env
 #undef m_dns
 #undef access
 #undef getifaddrs
@@ -50,6 +52,15 @@ int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned se
   if(!strcmp(cmd,"ip name-server 192.0.2.1:5354"))registered=true;
   return 0;
 }
+static bool isolated_ndm;
+int fake_exec_env(const char *path, char *const args[], char *const env[], struct buffer *out, unsigned seconds) {
+  assert(!strcmp(path,"/bin/ndmc") && env);
+  for (size_t i = 0; env[i]; i++) {
+    assert(strncmp(env[i], "LD_LIBRARY_PATH=", 16) && strncmp(env[i], "LD_PRELOAD=", 11));
+    if (!strcmp(env[i], "SDM_TEST_NDM=keep")) isolated_ndm = true;
+  }
+  return fake_exec(path,args,out,seconds);
+}
 int fake_dns(const char *address,const char *domain,uint16_t type,bool tcp,uint8_t *answer,size_t *size) {
   (void)address;(void)type;queries++;
   if(require_stopped)assert(!alive && !registered && https_on && tls_on);
@@ -90,7 +101,13 @@ int main(void) {
   struct buffer bootstrap={0};bootstrap_config(&i,&bootstrap);
   assert(!strncmp(bootstrap.data,"bootstrap 8.8.8.8:53\n",21));free(bootstrap.data);
   snprintf(i.m.init,sizeof(i.m.init),"test-dns");m_text(i.owner,"target","192.0.2.1:5354");
-  assert(!capture_dns(&i));assert(json_object_array_length(m_get(i.owner,"manuals"))==0);
+  assert(!setenv("LD_LIBRARY_PATH","/opt/lib",1) && !setenv("LD_PRELOAD","/opt/lib/fixture.so",1));
+  assert(!setenv("SDM_TEST_NDM","keep",1));
+  assert(!capture_dns(&i) && isolated_ndm);
+  assert(!strcmp(getenv("LD_LIBRARY_PATH"),"/opt/lib") && !strcmp(getenv("LD_PRELOAD"),"/opt/lib/fixture.so"));
+  unsetenv("LD_LIBRARY_PATH");
+  unsetenv("LD_PRELOAD");
+  assert(json_object_array_length(m_get(i.owner,"manuals"))==0);
   transports=2;example_unavailable=true;assert(!verify_original_dns(&i));example_unavailable=false;
   assert(!verify_original_dns(&i));
   assert(!route_dns(&i,true));assert(registered && !https_on && !tls_on);

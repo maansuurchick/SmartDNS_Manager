@@ -14,7 +14,29 @@ int fixture_fetch(struct manager *m, const char *url, J *previous, bool force,
   return force ? m_buffer(body, hosts, strlen(hosts)) : 0;
 }
 
+static void test_history_sample(void) {
+  struct manager m = {.state = json_object_new_object()};
+  assert(m_prepare_state(m.state));
+  J *diff = json_object_new_object(), *added = json_object_new_array();
+  m_add(diff, "added", added);
+  for (int i = 0; i < 250; i++) {
+    char domain[32];
+    snprintf(domain, sizeof(domain), "d%d.test", i);
+    json_object_array_add(added, json_object_new_string(domain));
+  }
+  m_num(diff, "added_count", 250);
+  m_event(&m, "hosts", "ok", NULL, diff);
+  assert(json_object_array_length(added) == 250);
+  json_object_put(diff);
+  J *event = json_object_array_get_idx(m_get(m.state, "history"), 0);
+  J *saved = m_get(event, "diff"), *sample = m_get(saved, "added");
+  assert(m_int(saved, "added_count") == 250 && json_object_array_length(sample) == 200);
+  assert(!strcmp(json_object_get_string(json_object_array_get_idx(sample, 199)), "d199.test"));
+  json_object_put(m.state);
+}
+
 int main(void) {
+  test_history_sample();
   struct manager m = {0};
   strcpy(m.dir, "/tmp/sdm-source-XXXXXX");
   assert(mkdtemp(m.dir));

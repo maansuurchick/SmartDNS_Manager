@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Black-box verification of the C11 panel, rules, snapshots and independent DNS."""
-import argparse,base64,concurrent.futures,copy,gzip,hashlib,io,json,os,pathlib,re,shlex,socket,struct,subprocess,tarfile,tempfile,time,urllib.error,urllib.request
+import argparse,base64,concurrent.futures,copy,gzip,hashlib,io,json,os,pathlib,shlex,socket,struct,subprocess,tarfile,tempfile,time,urllib.error,urllib.request
 from datetime import datetime
+from project_version import VERSION
+
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-VERSION=re.search(r'project\(smartdns_core VERSION ([0-9.]+)',(ROOT/'core/CMakeLists.txt').read_text()).group(1)
+
 p=argparse.ArgumentParser();p.add_argument('--binary',default='work/build/amd64/smartdns-core');a=p.parse_args();BINARY=str((ROOT/a.binary).resolve());ENV=os.environ.copy();OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def port():
  s=socket.socket();s.bind(('127.0.0.1',0));n=s.getsockname()[1];s.close();return n
@@ -124,9 +126,56 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/config','PUT',candidate,expected=400)
   request(base,'/api/config','PUT',cfg)
   records=request(base,'/api/records');assert records['total']==4,records
+  # Overlapping subscriptions keep every alternative and the chosen source.
+  overlap=copy.deepcopy(cfg)
+  overlap['sources'].append(dict(overlap['sources'][-1],id='second',url='local:second',priority=20))
+  request(base,'/api/action','POST',{'action':'import','id':'second','content':'8.8.8.8 dual.test\n'})
+  request(base,'/api/config','PUT',overlap)
+  request(base,'/api/action','POST',{'action':'update','id':'second','force':True})
+  for owner in ('localtest','second'):
+   overlap['selected']['dual.test']=owner
+   request(base,'/api/config','PUT',overlap)
+   row,=request(base,'/api/records?q=dual.test')['rows']
+   assert row['source']==owner and [v['source'] for v in row['conflicts']]==['localtest','second'],row
+   assert row['ips']==next(v['ips'] for v in row['conflicts'] if v['source']==owner)
+  request(base,'/api/config','PUT',cfg)
+  # A local upload creates and loads its subscription as one action.
+  uploaded_source={**cfg['sources'][0],'id':'one-step-file','name':'Uploaded','enabled':False,'url':'local:one-step-file'}
+  upload={'action':'import-source','source':uploaded_source,'content':'1.1.1.1 upload.test\n'}
+  request(base,'/api/action','POST',upload)
+  assert any(v['id']=='one-step-file' for v in request(base,'/api/config')['sources'])
+  assert request(base,'/api/status')['state']['sources']['one-step-file']['domains']==1
+  request(base,'/api/action','POST',{**upload,'content':'8.8.8.8 changed.test\n'},expected=400)
+  request(base,'/api/config','PUT',cfg)
   groups=request(base,'/api/imported-groups');assert sorted(g['name'] for g in groups)==['Games','Сервисы'],groups
   gid='auto:'+hashlib.sha256(b'localtest\0games').hexdigest()[:32];assert next(g for g in groups if g['name']=='Games')['id']==gid
   preview=request(base,'/api/action','POST',{'action':'preview'});request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
+  guarded=copy.deepcopy(cfg)
+  guarded['guard_changes']=True
+  guarded['manual'].update({f'guard-{i}.example':['1.1.1.1'] for i in range(32)})
+  request(base,'/api/config','PUT',guarded)
+  assert request(base,'/api/action','POST',{'action':'apply-rules'})['applied']
+  request(base,'/api/config','PUT',cfg)
+  reduced=request(base,'/api/action','POST',{'action':'apply-rules'})
+  assert reduced['diff']['suspicious'] and 'applied' not in reduced
+  assert query(('127.0.0.1',dns_port),'guard-0.example')[-4:]==socket.inet_aton('1.1.1.1')
+  request(base,'/api/action','POST',{'action':'apply','hash':reduced['hash']})
+  # A read failure must never turn the previous snapshot into an empty baseline.
+  active_file=data/'active.hosts'
+  saved=data/'saved.hosts'
+  active_file.rename(saved)
+  try:
+   active_file.mkdir()
+   failure=request(base,'/api/action','POST',{'action':'preview'},expected=400)
+   assert 'HOSTS' in failure['error']
+  finally:
+   active_file.rmdir()
+   saved.rename(active_file)
+  # A withdrawn source change must clear the pending snapshot.
+  for content,changed in ((source+'8.8.4.4 transient.test\n',True),(source,False)):
+   request(base,'/api/action','POST',{'action':'import','id':'localtest','content':content})
+   request(base,'/api/action','POST',{'action':'update','id':'localtest','force':True})
+   assert bool(request(base,'/api/status?summary=1')['state']['pending'])==changed
   assert query(('127.0.0.1',dns_port),'dual.test')[-4:]==socket.inet_aton('1.1.1.1')
   assert query(('127.0.0.1',dns_port),'xn--e1afmkfd.xn--p1ai')[-4:]==socket.inet_aton('1.1.1.1')
   assert query(('127.0.0.1',dns_port),'dual.test',28)[-16:]==socket.inet_pton(socket.AF_INET6,'2606:4700:4700::1111')
@@ -149,7 +198,12 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    request(base,'/api/config','PUT',routing)
    pending=request(base,'/api/action','POST',{'action':'preview'})
    assert pending['diff']['hosts_enabled'] is hosts_enabled,pending
+   changes=request(base,'/api/group-changes')
+   assert changes['known'] and ('dedicated' in changes['changed'] or changes['hosts_enabled'] != hosts_enabled),changes
+   request(base,'/api/action','POST',{'action':'apply','hash':'stale'},expected=400)
    request(base,'/api/action','POST',{'action':'apply','hash':pending['hash']})
+   changes=request(base,'/api/group-changes')
+   assert changes['known'] and not changes['changed'] and changes['hosts_enabled'] is hosts_enabled,changes
    trace=request(base,'/api/explain','POST',{'domain':'manual.test','type':'A'})
    if hosts_enabled:
     assert trace['path']=='hosts' and trace['answers']==['8.8.8.8'],trace
@@ -169,7 +223,10 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/action','POST',{'action':'restore-upload','snapshot':snapshot})
   assert request(base,'/api/runtime?summary=1')['logging'] is True
   assert query(('127.0.0.1',dns_port),'dual.test')[-4:]==socket.inet_aton('1.1.1.1')
-  profile=request(base,'/api/dns-profile');bad=copy.deepcopy(profile);bad['upstreams']=['https://127.0.0.1:9/dns-query'];request(base,'/api/dns-profile','PUT',bad,expected=400);assert request(base,'/api/dns-profile')==profile
+  profile=request(base,'/api/dns-profile')
+  assert profile['server_selection']=='ordered'
+  request(base,'/api/dns-profile','PUT',{**profile,'server_selection':'invalid'},expected=400)
+  bad=copy.deepcopy(profile);bad['upstreams']=['https://127.0.0.1:9/dns-query'];request(base,'/api/dns-profile','PUT',bad,expected=400);assert request(base,'/api/dns-profile')==profile
   request(base,'/api/journal','POST',{'enabled':False,'clear':True});request(base,'/api/cache','POST',{})
   request(base,'/api/action','POST',{'action':'engine','command':'stop'});assert request(base,'/api/status')['dns_running'] is False
   request(base,'/api/action','POST',{'action':'engine','command':'start'});assert request(base,'/api/status')['dns_ok']

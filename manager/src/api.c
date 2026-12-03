@@ -97,6 +97,7 @@ J *m_profile(struct manager *m) {
   J *p = json_object_new_object(), *primary = json_object_new_array(),
     *reserve = json_object_new_array();
   m_text(p, "mode", "normal");
+  m_text(p, "server_selection", "ordered");
   m_text(p, "endpoint", "");
   m_flag(p, "local", true);
   m_flag(p, "allow_fallback", false);
@@ -109,6 +110,8 @@ J *m_profile(struct manager *m) {
       continue;
     if (!strcmp(key, "dns_profile"))
       m_text(p, "mode", value);
+    else if (!strcmp(key, "server_selection"))
+      m_text(p, "server_selection", value);
     else if (!strcmp(key, "gateway_endpoint"))
       m_text(p, "endpoint", value);
     else if (!strcmp(key, "gateway_local"))
@@ -160,6 +163,10 @@ static int probe_server(struct manager *m, const char *url) {
 }
 int m_set_profile(struct manager *m, J *p) {
   const char *mode = m_str(p, "mode"), *endpoint = m_str(p, "endpoint");
+  const char *selection = m_str(p, "server_selection");
+  bool set_selection = m_get(p, "server_selection") != NULL;
+  if (set_selection && strcmp(selection, "ordered") && strcmp(selection, "fastest"))
+    return m_error(m, "Неизвестный режим выбора сервера");
   J *primary = m_get(p, "upstreams"), *reserve = m_get(p, "fallbacks");
   if ((strcmp(mode, "normal") && strcmp(mode, "gateway")) || !primary ||
       !json_object_is_type(primary, json_type_array) ||
@@ -179,6 +186,7 @@ int m_set_profile(struct manager *m, J *p) {
     sscanf(line, "%63s", key);
     if (!strcmp(key, "dns_profile") || !strcmp(key, "gateway_endpoint") ||
         !strcmp(key, "gateway_local") || !strcmp(key, "gateway_fallback") ||
+        (set_selection && !strcmp(key, "server_selection")) ||
         !strcmp(key, "upstream") || !strcmp(key, "fallback"))
       continue;
     m_printf(&next, "%s\n", line);
@@ -187,6 +195,8 @@ int m_set_profile(struct manager *m, J *p) {
   m_printf(&next, "dns_profile %s\ngateway_local %s\ngateway_fallback %s\n",
            mode, m_bool(p, "local") ? "true" : "false",
            m_bool(p, "allow_fallback") ? "true" : "false");
+  if (!strcmp(selection, "fastest"))
+    m_printf(&next, "server_selection fastest\n");
   if (*endpoint)
     m_printf(&next, "gateway_endpoint %s\n", endpoint);
   for (unsigned pool = 0; pool < 2; pool++) {
@@ -369,6 +379,13 @@ J *m_diagnose(struct manager *m, const char *raw, const char *public_dns) {
   }
   size_t n;
   char **ips = m_keys(all_ips, &n);
+  if (!ips) {
+    json_object_put(all_ips);
+    json_object_put(trace);
+    json_object_put(r);
+    m_error(m, "Не хватает памяти для диагностики");
+    return NULL;
+  }
   for (size_t i = 0; i < n && json_object_array_length(checks) < 24; i++)
     for (int k = 0; k < m_int(m->config, "diagnostic_retries"); k++) {
       J *check = m_check_ip(m, domain, ips[i]);
@@ -453,6 +470,11 @@ int m_select_ips(struct manager *m) {
   int result = 0;
   size_t count;
   char **keys = m_keys(p.entries, &count);
+  if (!keys) {
+    m_preview_free(&p);
+    json_object_put(selected);
+    return m_error(m, "Не хватает памяти для выбора IP");
+  }
   for (size_t i = 0; i < count; i++) {
     if (!strncmp(keys[i], "*.", 2) ||
         *m_str(m_get(m->config, "pinned"), keys[i]))

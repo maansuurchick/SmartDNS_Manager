@@ -83,6 +83,7 @@ int m_lower_utf8(const char *, char *, size_t);
 bool m_public(const char *);
 bool m_contains(J *, const char *);
 char **m_keys(J *, size_t *);
+int m_exec_env(const char *, char *const[], char *const[], struct buffer *, unsigned);
 int m_exec(const char *, char *const[], struct buffer *, unsigned);
 void m_query_parameter(const char *, const char *, char *, size_t);
 J *m_resources(void);

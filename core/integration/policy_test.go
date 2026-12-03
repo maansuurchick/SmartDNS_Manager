@@ -397,8 +397,9 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 		}
 	}
 	write(filepath.Join(dir, "config.json"), `{"query_log_enabled":false}`)
-	write(hosts, "# smartdns-disable-local\n# smartdns-group ws.chatgpt.com chat\n# smartdns-group-ai chat 1\n")
-	write(hosts+".dns-ai.json", `{"1":{"url":"https://ai-down.example.net/dns-query"}}`)
+	write(hosts, "# smartdns-disable-local\n# smartdns-group ws.chatgpt.com chat\n# smartdns-group-ai chat 1\n"+
+		"# smartdns-group gemini.google.com gemini\n# smartdns-group-ai gemini 4\n")
+	write(hosts+".dns-ai.json", `{"1":{"url":"https://ai-down.example.net/dns-query"},"4":{"url":"https://AI-DOWN.example.net:443/dns-query"}}`)
 	control, stop = launchNative(t, binary, config)
 	defer stop()
 	type sample struct {
@@ -414,18 +415,43 @@ func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 		defer res.Body.Close()
 		var state struct {
 			URL    string `json:"1"`
+			Gemini string `json:"4"`
 			Errors map[string]sample
 		}
 		if err := json.NewDecoder(res.Body).Decode(&state); err != nil || state.URL == "" {
 			t.Fatalf("invalid AI profile response %v: %+v", err, state)
 		}
+		if state.URL == "https://ai-down.example.net/dns-query" && state.Gemini != "https://AI-DOWN.example.net:443/dns-query" {
+			t.Fatal("both AI routes must be active before testing shared recovery")
+		}
 		return state.URL, state.Errors
 	}
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= 2; i++ {
 		query("ws.chatgpt.com.", dns.RcodeServerFailure, "")
 		_, signals := profiles()
-		if i < 3 && len(signals) != 0 || i == 3 && signals["1"] != (sample{"ws.chatgpt.com", 1}) {
+		if len(signals) != 0 {
 			t.Fatalf("wrong AI failure signal after %d queries: %+v", i, signals)
+		}
+	}
+	before := snapshotServers()
+	for i := 0; i < 4; i++ {
+		query("gemini.google.com.", dns.RcodeServerFailure, "")
+	}
+	after := snapshotServers()
+	if len(before) != 3 || len(after) != 3 || after[2].Checks != before[2].Checks {
+		t.Fatal("Gemini did not reuse the ChatGPT endpoint cooldown")
+	}
+	if _, signals := profiles(); len(signals) != 0 {
+		t.Fatal("suppressed exchanges triggered an AI failure signal")
+	}
+	for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		query("ws.chatgpt.com.", dns.RcodeServerFailure, "")
+		_, signals := profiles()
+		if signals["1"] == (sample{"ws.chatgpt.com", 1}) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("real recovery failure did not trigger the AI failure signal")
 		}
 	}
 	write(hosts+".dns-ai.json", `{"1":{"url":"https://ai-new.example.net/dns-query"}}`)

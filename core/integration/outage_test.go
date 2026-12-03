@@ -1,0 +1,243 @@
+package coretest
+
+import (
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+func TestProfileOutageRecovery(t *testing.T) {
+	binary := nativeBinary(t)
+	dir := t.TempDir()
+	var offline atomic.Bool
+	var reserveReady atomic.Bool
+	probeStarted := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	groupStarted := make(chan struct{}, 1)
+	releaseGroup := make(chan struct{})
+	var requests [3]atomic.Int64
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		if q.Unpack(wire) != nil || len(q.Question) != 1 {
+			http.Error(w, "bad DNS", 400)
+			return
+		}
+		var i int
+		if _, err := fmt.Sscanf(r.URL.Path, "/dns/%d", &i); err != nil || i < 0 || i >= len(requests) {
+			http.NotFound(w, r)
+			return
+		}
+		if q.Question[0].Name == "example.com." {
+			// Periodic health checks must not unlock the profile in this test.
+			w.WriteHeader(503)
+			return
+		}
+		requests[i].Add(1)
+		if q.Question[0].Name == "recover.chat.test." {
+			groupStarted <- struct{}{}
+			select {
+			case <-releaseGroup:
+			case <-r.Context().Done():
+			}
+		}
+		if q.Question[0].Name == "recovery-0.test." && i == 0 {
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseProbe:
+			case <-r.Context().Done():
+			}
+		}
+		if offline.Load() && !(i == 2 && reserveReady.Load()) {
+			w.WriteHeader(503)
+			return
+		}
+		reply := new(dns.Msg).SetReply(q)
+		reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name,
+			Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
+		wire, _ = reply.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(wire)
+	}))
+	defer upstream.Close()
+	write := func(name, contents string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	ca := write("ca.pem", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw})))
+	hosts := write("hosts", "192.0.2.1 local.test\n")
+	port, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := port.Addr().String()
+	port.Close()
+	config := write("dns.conf", fmt.Sprintf("listen %s\nhosts %s\nca_file %s\nupstream %[4]s/dns/0\nupstream %[4]s/dns/1\nfallback %[4]s/dns/2\n",
+		address, hosts, ca, upstream.URL))
+	_, stop := launchNative(t, binary, config)
+	defer stop()
+	lookup := func(name string) int {
+		client := &dns.Client{Timeout: 2 * time.Second}
+		answer, _, err := client.Exchange(new(dns.Msg).SetQuestion(name+".", dns.TypeA), address)
+		if err != nil || (answer.Rcode == dns.RcodeSuccess && len(answer.Answer) != 1) {
+			return -1
+		}
+		return answer.Rcode
+	}
+	if lookup("cached.test") != dns.RcodeSuccess {
+		t.Fatal("warm-up failed")
+	}
+	offline.Store(true)
+	if lookup("outage.test") != dns.RcodeServerFailure || lookup("confirm.test") != dns.RcodeServerFailure {
+		t.Fatal("expected a transport failure")
+	}
+	counts := func() [3]int64 { return [3]int64{requests[0].Load(), requests[1].Load(), requests[2].Load()} }
+	before := counts()
+	if before[0] < 2 || before[1] == 0 || before[2] == 0 {
+		t.Fatalf("incomplete initial failover: %v", before)
+	}
+	burst := func(t *testing.T, suffixes ...string) {
+		t.Helper()
+		results := make(chan int, 32)
+		for i := 0; i < cap(results); i++ {
+			go func(i int) { results <- lookup(fmt.Sprintf("burst-%d.%s", i, suffixes[i%len(suffixes)])) }(i)
+		}
+		for i := 0; i < cap(results); i++ {
+			if code := <-results; code != dns.RcodeServerFailure {
+				t.Fatalf("burst query returned %d", code)
+			}
+		}
+	}
+	burst(t, "test")
+	if lookup("local.test") != dns.RcodeSuccess || lookup("cached.test") != dns.RcodeSuccess || counts() != before {
+		t.Fatalf("local/cache resolution or storm suppression failed: %v -> %v", before, counts())
+	}
+	reserveReady.Store(true)
+	for i := range requests {
+		time.Sleep(2100 * time.Millisecond)
+		before = counts()
+		result := make(chan int, 1)
+		go func(i int) { result <- lookup(fmt.Sprintf("recovery-%d.test", i)) }(i)
+		if i == 0 {
+			select {
+			case <-probeStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first recovery probe did not start")
+			}
+			during := counts()
+			burst(t, "test")
+			afterBurst := counts()
+			close(releaseProbe)
+			if afterBurst != during {
+				t.Fatal("clients made extra attempts during in-flight recovery")
+			}
+		}
+		rc := <-result
+		after := counts()
+		for j := range after {
+			if (j == i && after[j] == before[j]) || (j != i && after[j] != before[j]) {
+				t.Fatalf("recovery %d contacted wrong endpoints: %v -> %v", i, before, after)
+			}
+		}
+		if (i < 2 && rc != dns.RcodeServerFailure) || (i == 2 && rc != dns.RcodeSuccess) {
+			t.Fatalf("recovery %d returned %d", i, rc)
+		}
+	}
+	if lookup("after-recovery.test") != dns.RcodeSuccess {
+		t.Fatal("profile did not reopen immediately after the reserve recovered")
+	}
+	stop()
+
+	t.Run("GroupSharedEndpoint", func(t *testing.T) {
+		write("hosts", fmt.Sprintf("# smartdns-disable-local\n"+
+			"# smartdns-group *.chat.test chatgpt\n# smartdns-group *.gem.test gemini\n"+
+			"# smartdns-group *.claude.test claude\n"+
+			"# smartdns-group-dns chatgpt %[1]s/dns/0\n# smartdns-group-dns gemini %[1]s/dns/0\n"+
+			"# smartdns-group-dns claude %[1]s/dns/2\n", upstream.URL))
+		write("dns.conf", fmt.Sprintf("listen %s\nhosts %s\nca_file %s\nupstream %s/dns/2\n",
+			address, hosts, ca, upstream.URL))
+		control, stopGroups := launchNative(t, binary, config)
+		defer stopGroups()
+		// Let the initial scheduled probes finish before we measure client I/O.
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			res, err := control.Get("http://localhost/snapshot?summary=1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var state struct {
+				Upstreams []struct {
+					Pool   string
+					Checks int
+				}
+			}
+			err = json.NewDecoder(res.Body).Decode(&state)
+			res.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ready := 0
+			for _, row := range state.Upstreams {
+				if row.Pool == "group" && row.Checks > 0 {
+					ready++
+				}
+			}
+			if ready == 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("group probes did not finish")
+			}
+		}
+		offline.Store(false)
+		if lookup("warm.chat.test") != dns.RcodeSuccess {
+			t.Fatal("group warm-up failed")
+		}
+		offline.Store(true)
+		if lookup("fail.chat.test") != dns.RcodeServerFailure || lookup("fail.gem.test") != dns.RcodeServerFailure {
+			t.Fatal("expected failures from both groups")
+		}
+		before := counts()
+		burst(t, "chat.test", "gem.test")
+		if counts() != before {
+			t.Fatal("groups did not share the cooldown")
+		}
+		if lookup("alive.claude.test") != dns.RcodeSuccess || lookup("ordinary.test") != dns.RcodeSuccess {
+			t.Fatal("unrelated endpoint or ordinary DNS was blocked")
+		}
+		time.Sleep(2100 * time.Millisecond)
+		offline.Store(false)
+		result := make(chan int, 1)
+		go func() { result <- lookup("recover.chat.test") }()
+		select {
+		case <-groupStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("group recovery did not start")
+		}
+		burst(t, "gem.test", "chat.test")
+		close(releaseGroup)
+		if <-result != dns.RcodeSuccess || counts()[0] != before[0]+1 {
+			t.Fatal("expected exactly one shared recovery exchange")
+		}
+		if lookup("restored.gem.test") != dns.RcodeSuccess || lookup("restored.chat.test") != dns.RcodeSuccess {
+			t.Fatal("both groups must resume immediately")
+		}
+	})
+}

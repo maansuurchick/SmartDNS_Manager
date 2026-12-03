@@ -60,14 +60,20 @@ void m_event(struct manager *m, const char *source, const char *result,
     m_text(m->state, "last_error", error);
   }
   if (diff) {
-    m_add(event, "diff", m_copy(diff));
-    const char *fields[] = {"added", "changed", "removed"};
-    for (size_t k = 0; k < 3; k++) {
-      J *items = m_get(m_get(event, "diff"), fields[k]);
-      if (items && json_object_array_length(items) > 200)
-        json_object_array_del_idx(items, 200,
-                                  json_object_array_length(items) - 200);
+    J *summary = json_object_new_object();
+    json_object_object_foreach(diff, field, value) {
+      if (strcmp(field, "added") && strcmp(field, "changed") && strcmp(field, "removed")) {
+        m_add(summary, field, json_object_get(value));
+        continue;
+      }
+      size_t count = json_object_array_length(value);
+      if (count > 200) count = 200;
+      J *sample = json_object_new_array_ext((int)count);
+      for (size_t i = 0; i < count; i++)
+        json_object_array_add(sample, json_object_get(json_object_array_get_idx(value, i)));
+      m_add(summary, field, sample);
     }
+    m_add(event, "diff", summary);
   } else {
     J *empty = json_object_new_object();
     m_add(event, "diff", m_compare(empty, empty));
@@ -152,10 +158,9 @@ J *m_snapshot(struct manager *m) {
   J *cache = json_object_new_object(), *imports = json_object_new_object();
   m_add(s, "cache", cache);
   m_add(s, "imports", imports);
-  const char *names[] = {"active.hosts", NULL};
   for (unsigned i = 0; i < 2; i++) {
     if (!i)
-      m_path(m, path, names[i]);
+      m_path(m, path, "active.hosts");
     else
       snprintf(path, sizeof(path), "%s", m->conf);
     size_t n;
@@ -165,8 +170,10 @@ J *m_snapshot(struct manager *m) {
       m_error(m, "Не удалось прочитать рабочий снимок");
       return NULL;
     }
-    m_add(s, i ? "engine" : "hosts", encoded(data, n));
+    J *file = encoded(data, n);
     free(data);
+    if (!file) goto encoding_failed;
+    m_add(s, i ? "engine" : "hosts", file);
   }
   {
     json_object_object_foreach(sources, k, v) {
@@ -181,8 +188,10 @@ J *m_snapshot(struct manager *m) {
       size_t n;
       char *data = m_read(path, 8 << 20, &n);
       if (data) {
-        m_add(cache, hash, encoded(data, n));
+        J *file = encoded(data, n);
         free(data);
+        if (!file) goto encoding_failed;
+        m_add(cache, hash, file);
       }
     }
   }
@@ -197,11 +206,17 @@ J *m_snapshot(struct manager *m) {
     size_t n;
     char *data = m_read(path, 8 << 20, &n);
     if (data) {
-      m_add(imports, url + 6, encoded(data, n));
+      J *file = encoded(data, n);
       free(data);
+      if (!file) goto encoding_failed;
+      m_add(imports, url + 6, file);
     }
   }
   return s;
+encoding_failed:
+  json_object_put(s);
+  m_error(m, "Не хватает памяти для резервной копии");
+  return NULL;
 }
 static bool backup_name(const char *name) {
   size_t n = strlen(name);
@@ -479,6 +494,8 @@ int m_recover(struct manager *m) {
   return r;
 }
 int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
+  if (confirmed && *confirmed && strcmp(confirmed, p->hash))
+    return m_error(m, "Снимок изменился. Проверьте изменения ещё раз");
   if (p->ai_profiles && m_ai_apply_ready(m, p->ai_profiles))
     return -1;
   char existing_path[4096];
@@ -492,6 +509,25 @@ int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
   if (!strcmp(existing_hash, p->hash)) {
     if (m_verify(m, NULL))
       return -1;
+    /* Group metadata can change while the generated rules stay identical. */
+    char config_path[4096];
+    m_path(m, config_path, "active-config.json");
+    J *active = m_json_file(config_path);
+    bool changed = !active;
+    if (!active) active = m_copy(m->config);
+    if (!active) return m_error(m, "Не хватает памяти для снимка групп");
+    const char *fields[] = {"groups", "rule_groups", "hosts_enabled"};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
+      const char *key = fields[i];
+      J *value = m_get(m->config, key);
+      if (json_object_equal(m_get(active, key), value)) continue;
+      if (value) m_add(active, key, json_object_get(value));
+      else json_object_object_del(active, key);
+      changed = true;
+    }
+    int result = changed ? save_named(m, "active-config.json", active) : 0;
+    json_object_put(active);
+    if (result) return -1;
     m_text(m->state, "pending", "");
     return m_save(m);
   }
@@ -836,6 +872,8 @@ int m_update(struct manager *m, bool force, const char *id, bool apply) {
     m_text(m->state, "pending", p.hash);
     if (apply && m_apply(m, &p, ""))
       failed = true;
+  } else {
+    m_text(m->state, "pending", "");
   }
   m_preview_free(&p);
   if (m_save(m))

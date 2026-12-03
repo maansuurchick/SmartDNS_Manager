@@ -42,6 +42,7 @@ struct group_health {
     char *url, *key;
     bool public_only;
     struct upstream_health status;
+    uint64_t instance, retry_after; /* UINT64_MAX while a recovery exchange owns the endpoint. */
 };
 struct configuration {
     struct configuration *shared;
@@ -53,8 +54,14 @@ struct configuration {
     struct upstream *route_server;
     struct group_health *group_servers; /* Owned by the root configuration. */
     size_t group_server_count;
-    uint64_t group_revision;
+    uint64_t group_revision, next_group_instance;
     size_t upstream_count, fallback_count;
+    bool prefer_fast;
+    struct pool_choice choices[2];
+    /* Root only, protected by health_lock. */
+    uint64_t retry_after;
+    size_t recovery_cursor;
+    bool recovery_inflight, previous_profile_failure;
     bool gateway_mode, gateway_local, gateway_fallback, has_gateway;
     struct dns_cache cache;
     size_t cache_size;
@@ -155,6 +162,9 @@ static int config_read(const char *path, struct configuration *c) {
             *servers=grown;
             if (upstream_init(&(*servers)[*count],value)) goto done;
             (*count)++;
+        } else if (!strcmp(key,"server_selection")) {
+            if (strcmp(value,"ordered") && strcmp(value,"fastest")) goto done;
+            c->prefer_fast=!strcmp(value,"fastest");
         } else if (!strcmp(key,"gateway_endpoint")) {
             if (c->has_gateway || upstream_init(&c->gateway,value)) goto done;
             c->has_gateway=true;
@@ -313,7 +323,11 @@ static int update_group_servers(struct configuration *c,const struct host_table 
     bool changed=count!=c->group_server_count;
     for (size_t i=0;i<count;i++) {
         struct group_health *previous=find_group_server(c->group_servers,c->group_server_count,next[i].key);
-        if (previous) next[i].status=previous->status;
+        if (previous) {
+            next[i].status=previous->status;
+            next[i].instance=previous->instance;
+            next[i].retry_after=previous->retry_after;
+        } else next[i].instance=++c->next_group_instance;
         if (!changed && (strcmp(c->group_servers[i].url,next[i].url) ||
                          c->group_servers[i].public_only != next[i].public_only)) changed=true;
     }
@@ -339,18 +353,52 @@ static void record_health(struct upstream_health *target,const struct upstream_h
     if (sample->failed) { target->failures++; target->last_failure=sample->last_failure; }
     else target->last_success=sample->last_success;
 }
-static void record_group_health(struct configuration *root,const struct upstream *server,uint64_t revision) {
+enum { GROUP_DEFERRED = -2 };
+
+/* Client requests and periodic checks compete for the same recovery slot.
+ * The table can be replaced during I/O; never keep an entry pointer across it. */
+static int group_server_exchange(struct configuration *c,struct upstream *server,uint64_t revision,
+                                 uint8_t *query,size_t size,uint8_t *answer,size_t *length,uint64_t deadline) {
+    struct configuration *root=shared_config(c);
     char key[2048];
     server_key(server,key);
     pthread_mutex_lock(&health_lock);
-    if (!revision || root->group_revision==revision) {
-        struct group_health *entry=find_group_server(root->group_servers,root->group_server_count,key);
-        if (entry) record_health(&entry->status,&server->health);
+    struct group_health *entry=find_group_server(root->group_servers,root->group_server_count,key);
+    if ((revision && revision!=root->group_revision) || (entry && entry->retry_after>dns_now_ms())) {
+        pthread_mutex_unlock(&health_lock);
+        return GROUP_DEFERRED;
+    }
+    uint64_t instance=entry ? entry->instance : 0;
+    bool recovery=entry && entry->retry_after;
+    if (recovery) entry->retry_after=UINT64_MAX;
+    pthread_mutex_unlock(&health_lock);
+
+    struct bootstrap_servers boot={c->bootstrap_addresses,c->bootstrap_count};
+    int result=upstream_exchange(server,&boot,*c->cafile ? c->cafile : NULL,
+                                 query,size,answer,length,deadline);
+    pthread_mutex_lock(&health_lock);
+    entry=find_group_server(root->group_servers,root->group_server_count,key);
+    if (entry && entry->instance==instance) {
+        bool previous_failure=entry->status.failed;
+        record_health(&entry->status,&server->health);
+        if (recovery || !entry->retry_after) {
+            if (!result) entry->retry_after=0;
+            else if (recovery || previous_failure) entry->retry_after=dns_now_ms()+2000;
+        }
     }
     pthread_mutex_unlock(&health_lock);
+    return result;
 }
 
-static int group_exchange(struct configuration *c, struct upstream *servers, size_t count,
+/* The caller holds health_lock while updating samples and selecting a server. */
+static void select_server(struct configuration *root,unsigned pool,size_t measured,uint64_t now) {
+    if (!root->prefer_fast || pool>1) return;
+    struct upstream *servers=pool ? root->fallbacks : root->upstreams;
+    size_t count=pool ? root->fallback_count : root->upstream_count;
+    upstream_select(&root->choices[pool],servers,count,measured,now);
+}
+
+static int group_exchange(struct configuration *c, struct upstream *servers, size_t count, size_t only,
                           uint8_t *query, size_t size, uint8_t *answer, size_t *length) {
     struct bootstrap_servers boot={c->bootstrap_addresses,c->bootstrap_count};
     uint64_t deadline=dns_now_ms()+4000;
@@ -361,13 +409,24 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
                             servers==c->fallbacks ? shared->fallbacks : &shared->gateway;
     pthread_mutex_lock(&health_lock);
     for (size_t i=0;i<count;i++) servers[i].health.failed=health[i].health.failed;
+    size_t preferred=0;
+    if (shared->prefer_fast && servers!=&c->gateway)
+        preferred=shared->choices[servers==c->fallbacks].index;
     pthread_mutex_unlock(&health_lock);
     for (size_t i=0;i<count;i++) order[i]=i;
+    if (preferred<count && preferred) {
+        memmove(order+1,order,preferred*sizeof(*order));
+        order[0]=preferred;
+    }
     for (size_t i=1;i<count;i++) {
         size_t k=i;
         while (k && (servers[order[k-1]].health.failed && !servers[order[k]].health.failed)) {
             size_t prior=order[k-1]; order[k-1]=order[k]; order[k]=prior; k--;
         }
+    }
+    if (only<count) {
+        order[0]=only;
+        count=1;
     }
     for (size_t position=0;position<count && dns_now_ms()<deadline;position++) {
         size_t i=order[position];
@@ -382,17 +441,78 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
         json_number(attempt,"milliseconds",servers[i].health.latency_ms);
         if (c->attempts) json_object_array_add(c->attempts,attempt);
         else json_object_put(attempt);
-        struct configuration *shared=shared_config(c);
         struct upstream *status=servers==c->upstreams ? &shared->upstreams[i] :
                                 servers==c->fallbacks ? &shared->fallbacks[i] : &shared->gateway;
         if (shared!=c) {
             pthread_mutex_lock(&health_lock);
             record_health(&status->health,&servers[i].health);
+            if (servers!=&c->gateway && servers[i].health.failed)
+                select_server(shared,servers==c->fallbacks,SIZE_MAX,dns_now_ms());
             pthread_mutex_unlock(&health_lock);
         }
         if (!result) { c->last_upstream=servers[i].url; return 0; }
     }
     return -1;
+}
+
+/* A failed exchange for one name isn't enough to pause a profile while it
+ * still has untried or working endpoints. A valid negative DNS reply counts
+ * as a working transport. Group routes, HOSTS and cache use separate paths. */
+static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,uint8_t *answer,size_t *length) {
+    struct configuration *root=shared_config(c);
+    bool ordinary=!c->gateway_mode || c->gateway_fallback;
+    struct {
+        struct upstream *local, *shared;
+        size_t count;
+        const char *path;
+    } pools[]={
+        {&c->gateway,&root->gateway,c->gateway_mode ? 1U : 0U,"gateway"},
+        {c->upstreams,root->upstreams,ordinary ? c->upstream_count : 0,c->gateway_mode ? "gateway_fallback" : "upstream"},
+        {c->fallbacks,root->fallbacks,ordinary ? c->fallback_count : 0,c->gateway_mode ? "gateway_fallback" : "fallback"}
+    };
+    size_t slot=0;
+    pthread_mutex_lock(&health_lock);
+    bool recovering=root->retry_after!=0;
+    if (recovering) {
+        if (root->recovery_inflight || dns_now_ms()<root->retry_after) {
+            pthread_mutex_unlock(&health_lock);
+            return -1;
+        }
+        root->recovery_inflight=true;
+        slot=root->recovery_cursor;
+        root->recovery_cursor=(slot+1)%(pools[0].count+pools[1].count+pools[2].count);
+    }
+    pthread_mutex_unlock(&health_lock);
+
+    int result=-1;
+    for (size_t i=0;i<3;i++) {
+        if (recovering && slot>=pools[i].count) {
+            slot-=pools[i].count;
+            continue;
+        }
+        if (!pools[i].count) continue;
+        c->last_path=pools[i].path;
+        result=group_exchange(c,pools[i].local,pools[i].count,recovering ? slot : SIZE_MAX,query,size,answer,length);
+        if (!result || recovering) break;
+    }
+    pthread_mutex_lock(&health_lock);
+    if (recovering) root->recovery_inflight=false;
+    if (!result) {
+        root->retry_after=0;
+        root->recovery_cursor=0;
+        root->previous_profile_failure=false;
+    } else if (recovering || !root->retry_after) {
+        bool all_failed=true;
+        for (size_t i=0;i<3;i++)
+            for (size_t j=0;j<pools[i].count;j++)
+                if (!pools[i].shared[j].health.failed) all_failed=false;
+        /* A malformed response can be specific to the question, even with
+         * only one configured endpoint. Allow the next query to confirm. */
+        if (all_failed && root->previous_profile_failure) root->retry_after=dns_now_ms()+2000;
+        root->previous_profile_failure=all_failed;
+    }
+    pthread_mutex_unlock(&health_lock);
+    return result;
 }
 static int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query,
                           size_t size, uint8_t *answer, size_t *length, bool public_only) {
@@ -413,11 +533,9 @@ static int route_exchange(struct configuration *c, const char *endpoint, uint8_t
         server->short_idle = true;
         server->public_only = public_only;
     }
-    struct bootstrap_servers boot = {c->bootstrap_addresses, c->bootstrap_count};
     c->last_upstream = server->url;
-    int result = upstream_exchange(server, &boot, *c->cafile ? c->cafile : NULL,
-                                   query, size, answer, length, dns_now_ms() + 4000);
-    record_group_health(shared_config(c),server,0);
+    int result = group_server_exchange(c,server,0,query,size,answer,length,dns_now_ms()+4000);
+    if (result==GROUP_DEFERRED) return result;
     if (c->attempts) {
         struct json_object *attempt = json_object_new_object();
         json_string(attempt, "server", server->url);
@@ -510,7 +628,7 @@ static int resolve(struct configuration *c, struct host_table *hosts,
         c->last_path = "group";
         if (!*endpoint) return -1;
         result = route_exchange(c, endpoint, query, size, answer, length, ai_profile != 0);
-        if (client_query && ai_profile && ai_profile < DNS_AI_PROFILE_COUNT) {
+        if (client_query && result!=GROUP_DEFERRED && ai_profile && ai_profile < DNS_AI_PROFILE_COUNT) {
             pthread_mutex_lock(&cache_lock);
             if (shared->generation == generation)
                 ai_note_reply(&ai_failures[ai_profile], &parsed,
@@ -519,16 +637,7 @@ static int resolve(struct configuration *c, struct host_table *hosts,
         }
         goto done;
     }
-    if (c->gateway_mode) {
-        result=group_exchange(c,&c->gateway,1,query,size,answer,length);
-        if (!result || !c->gateway_fallback) goto done;
-        c->last_path="gateway_fallback";
-    }
-    result=group_exchange(c,c->upstreams,c->upstream_count,query,size,answer,length);
-    if (result) {
-        c->last_path=c->gateway_mode ? "gateway_fallback" : "fallback";
-        result=group_exchange(c,c->fallbacks,c->fallback_count,query,size,answer,length);
-    }
+    result=profile_exchange(c,query,size,answer,length);
 done:
     if (!result) {
         pthread_mutex_lock(&cache_lock);
@@ -766,8 +875,13 @@ static void handle_control(int listener,struct configuration *c,struct configura
             if (pool<2 && c->gateway_mode && !c->gateway_fallback) continue;
             struct upstream *list=pool==2 ? &c->gateway : pool ? c->fallbacks : c->upstreams;
             size_t count=pool==2 ? (c->gateway_mode ? 1 : 0) : pool ? c->fallback_count : c->upstream_count;
-            for (size_t i=0;i<count;i++)
+            for (size_t i=0;i<count;i++) {
                 append_server_health(servers,list[i].url,pool==1 ? "reserve" : "primary",&list[i].health);
+                if (pool<2 && c->prefer_fast && i==c->choices[pool].index && !list[i].health.failed) {
+                    struct json_object *row=json_object_array_get_idx(servers,json_object_array_length(servers)-1);
+                    json_string(row,"preferred_reason",c->choices[pool].reason ? c->choices[pool].reason : "order");
+                }
+            }
         }
         for (size_t i=0;i<c->group_server_count;i++)
             append_server_health(servers,c->group_servers[i].url,"group",&c->group_servers[i].status);
@@ -1072,6 +1186,14 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
     struct upstream *target=pool==0 ? &root->upstreams[index] : pool==1 ? &root->fallbacks[index] : &root->gateway;
     pthread_mutex_lock(&health_lock);
     record_health(&target->health,&server->health);
+    if (!server->health.failed) {
+        root->retry_after=0;
+        root->recovery_cursor=0;
+        root->previous_profile_failure=false;
+    }
+    if (root->prefer_fast && pool<2) {
+        select_server(root,pool,index,dns_now_ms());
+    }
     pthread_mutex_unlock(&health_lock);
 }
 static void *worker_run(void *opaque) {
@@ -1120,13 +1242,15 @@ static void *worker_run(void *opaque) {
                 server=&group;
             }
             uint8_t question[512]; size_t size=dns_make_question(question,"example.com",1,0),length=0;
-            struct bootstrap_servers boot={config->bootstrap_addresses,config->bootstrap_count};
-            upstream_exchange(server,&boot,*config->cafile ? config->cafile : NULL,
-                              question,size,answer,&length,dns_now_ms()+3000);
             if (job.group_revision) {
-                record_group_health(root,server,job.group_revision);
+                group_server_exchange(config,server,job.group_revision,question,size,answer,&length,dns_now_ms()+3000);
                 upstream_free(server);
-            } else publish_probe(config,server,job.pool,job.index);
+            } else {
+                struct bootstrap_servers boot={config->bootstrap_addresses,config->bootstrap_count};
+                upstream_exchange(server,&boot,*config->cafile ? config->cafile : NULL,
+                                  question,size,answer,&length,dns_now_ms()+3000);
+                publish_probe(config,server,job.pool,job.index);
+            }
             continue;
         }
         unsigned tcp_queries=0;

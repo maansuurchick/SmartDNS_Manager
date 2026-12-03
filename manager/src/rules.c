@@ -2,6 +2,8 @@
 #include "manager.h"
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -307,7 +309,7 @@ int m_validate(struct manager *m, J *c) {
 static void add_ip(J *table, const char *domain, const char *ip) {
   J *a = m_get(table, domain);
   if (!a) {
-    a = json_object_new_array();
+    a = json_object_new_array_ext(1);
     m_add(table, domain, a);
   }
   if (!m_contains(a, ip))
@@ -456,6 +458,7 @@ J *m_compare(J *old, J *now) {
     *changed = json_object_new_array(), *removed = json_object_new_array();
   size_t n;
   char **keys = m_keys(now, &n);
+  if (!keys) goto failed;
   for (size_t i = 0; i < n; i++) {
     J *a = m_get(old, keys[i]);
     if (!a)
@@ -465,6 +468,7 @@ J *m_compare(J *old, J *now) {
   }
   free(keys);
   keys = m_keys(old, &n);
+  if (!keys) goto failed;
   for (size_t i = 0; i < n; i++)
     if (!m_get(now, keys[i]))
       json_object_array_add(removed, json_object_new_string(keys[i]));
@@ -479,6 +483,12 @@ J *m_compare(J *old, J *now) {
   m_add(d, "changed", changed);
   m_add(d, "removed", removed);
   return d;
+failed:
+  json_object_put(added);
+  json_object_put(changed);
+  json_object_put(removed);
+  json_object_put(d);
+  return NULL;
 }
 void m_preview_free(struct preview *p) {
   J *objects[] = {p->entries, p->owners,     p->conflicts, p->assignments,
@@ -492,7 +502,7 @@ void m_preview_free(struct preview *p) {
 J *m_preview_json(struct preview *p) {
   J *v = json_object_new_object();
   m_text(v, "hash", p->hash);
-  m_add(v, "diff", m_copy(p->diff));
+  m_add(v, "diff", json_object_get(p->diff));
   return v;
 }
 static int source_order(const void *a, const void *b) {
@@ -500,6 +510,29 @@ static int source_order(const void *a, const void *b) {
   int64_t left = m_int(x, "priority"), right = m_int(y, "priority");
   return left < right ? -1 : left > right ? 1 : strcmp(m_str(x, "id"), m_str(y, "id"));
 }
+static void append_choice(J *choices, J *source, J *ips) {
+  J *choice = json_object_new_object();
+  m_add(choice, "source", json_object_get(source));
+  m_add(choice, "ips", json_object_get(ips));
+  json_object_array_add(choices, choice);
+}
+
+/* Both metadata prefixes sort before the HOSTS rows. Within each prefix,
+   domain order is the byte order of the original complete lines. */
+static int append_metadata(struct buffer *hosts, const char *prefix, J *values) {
+  size_t count;
+  char **keys = m_keys(values, &count);
+  if (!keys) return -1;
+  for (size_t i = 0; i < count; i++) {
+    if (m_printf(hosts, "%s %s %s\n", prefix, keys[i], m_str(values, keys[i]))) {
+      free(keys);
+      return -1;
+    }
+  }
+  free(keys);
+  return 0;
+}
+
 int m_preview(struct manager *m, struct preview *p) {
   memset(p, 0, sizeof(*p));
   p->entries = json_object_new_object();
@@ -508,7 +541,7 @@ int m_preview(struct manager *m, struct preview *p) {
   p->assignments = m_copy(m_get(m->config, "rule_groups"));
   p->groups = json_object_new_array();
   p->exclusions = m_copy(m_get(m->config, "exclusions"));
-  J *variants = json_object_new_object(), *sections = json_object_new_object(),
+  J *sections = json_object_new_object(),
     *source_names = json_object_new_object(),
     *group_map = json_object_new_object(),
     *sources = m_get(m->config, "sources");
@@ -559,33 +592,23 @@ int m_preview(struct manager *m, struct preview *p) {
     }
     {
       json_object_object_foreach(table, domain, ips) {
-        J *vs = m_get(variants, domain);
-        if (!vs) {
-          vs = json_object_new_array();
-          m_add(variants, domain, vs);
+        J *first = m_get(p->entries, domain);
+        if (first) {
+          J *choices = m_get(p->conflicts, domain);
+          if (!choices) {
+            choices = json_object_new_array_ext(2);
+            m_add(p->conflicts, domain, choices);
+            append_choice(choices, m_get(p->owners, domain), first);
+          }
+          append_choice(choices, m_get(s, "id"), ips);
+          if (strcmp(id, m_str(m_get(m->config, "selected"), domain)))
+            continue;
         }
-        J *choice = json_object_new_object();
-        m_text(choice, "source", id);
-        m_add(choice, "ips", m_copy(ips));
-        json_object_array_add(vs, choice);
+        m_add(p->entries, domain, json_object_get(ips));
+        m_add(p->owners, domain, json_object_get(m_get(s, "id")));
       }
     }
     json_object_put(table);
-  }
-  {
-    json_object_object_foreach(variants, domain, vs) {
-      J *choice = json_object_array_get_idx(vs, 0);
-      const char *selected = m_str(m_get(m->config, "selected"), domain);
-      for (size_t i = 0; i < json_object_array_length(vs); i++) {
-        J *v = json_object_array_get_idx(vs, i);
-        if (!strcmp(m_str(v, "source"), selected))
-          choice = v;
-      }
-      m_add(p->entries, domain, m_copy(m_get(choice, "ips")));
-      m_text(p->owners, domain, m_str(choice, "source"));
-      if (json_object_array_length(vs) > 1)
-        m_add(p->conflicts, domain, m_copy(vs));
-    }
   }
   J *manual = m_get(m->config, "manual");
   {
@@ -615,6 +638,7 @@ int m_preview(struct manager *m, struct preview *p) {
   }
   size_t length;
   char **keys = m_keys(p->entries, &length);
+  if (!keys) { json_object_put(group_enabled); goto buffer_error; }
   for (size_t i = 0; i < length; i++)
     if (excluded(p->exclusions, keys[i])) {
       char name[256];
@@ -624,6 +648,7 @@ int m_preview(struct manager *m, struct preview *p) {
     }
   free(keys);
   keys = m_keys(p->entries, &length);
+  if (!keys) { json_object_put(group_enabled); goto buffer_error; }
   J *group_counts = json_object_new_object();
   for (size_t i = 0; i < length; i++) {
     const char *domain = keys[i], *owner = m_str(p->owners, domain),
@@ -634,6 +659,8 @@ int m_preview(struct manager *m, struct preview *p) {
       char lower[1024];
       if (m_lower_utf8(name, lower, sizeof(lower))) {
         free(keys);
+        json_object_put(group_counts);
+        json_object_put(group_enabled);
         m_error(m, "Неверное имя группы");
         goto done;
       }
@@ -680,6 +707,7 @@ int m_preview(struct manager *m, struct preview *p) {
   json_object_put(group_counts);
   json_object_put(group_enabled);
   keys = m_keys(p->entries, &length);
+  if (!keys) goto buffer_error;
   for (size_t i = 0; i < length; i++) {
     char domain[256];
     snprintf(domain, sizeof(domain), "%s", keys[i]);
@@ -694,7 +722,7 @@ int m_preview(struct manager *m, struct preview *p) {
     if (*pinned) {
       J *ips = m_get(p->entries, domain);
       if (m_contains(ips, pinned)) {
-        J *one = json_object_new_array();
+        J *one = json_object_new_array_ext(1);
         json_object_array_add(one, json_object_new_string(pinned));
         m_add(p->entries, domain, one);
       } else if (*m_str(m_get(m->config, "pinned"), domain)) {
@@ -711,40 +739,15 @@ int m_preview(struct manager *m, struct preview *p) {
   }
   /* Match the deterministic snapshot format, with metadata before HOSTS rows.
    */
-  struct buffer metadata = {0};
-  J *lines = json_object_new_array();
-  {
-    json_object_object_foreach(p->owners, domain, v) {
-      struct buffer line = {0};
-      m_printf(&line, "# smartdns-owner %s %s", domain,
-               json_object_get_string(v));
-      json_object_array_add(lines, json_object_new_string(line.data));
-      free(line.data);
-    }
-  }
-  {
-    json_object_object_foreach(p->assignments, domain, v) {
-      struct buffer line = {0};
-      m_printf(&line, "# smartdns-group %s %s", domain,
-               json_object_get_string(v));
-      json_object_array_add(lines, json_object_new_string(line.data));
-      free(line.data);
-    }
-  }
-  json_object_array_sort(lines, value_compare);
-  for (size_t i = 0; i < json_object_array_length(lines); i++)
-    m_printf(&metadata, "%s\n",
-             json_object_get_string(json_object_array_get_idx(lines, i)));
-  json_object_put(lines);
-  if (!metadata.size)
-    m_buffer(&metadata, "\n", 1);
-  m_buffer(&p->hosts, metadata.data, metadata.size);
-  free(metadata.data);
-  m_printf(&p->hosts, "# SmartDNS Manager; generated, do not edit\n");
+  if (append_metadata(&p->hosts, "# smartdns-group", p->assignments) ||
+      append_metadata(&p->hosts, "# smartdns-owner", p->owners) ||
+      (!p->hosts.size && m_buffer(&p->hosts, "\n", 1)) ||
+      m_printf(&p->hosts, "# SmartDNS Manager; generated, do not edit\n"))
+    goto buffer_error;
   J *hosts_enabled = m_get(m->config, "hosts_enabled");
   bool local_disabled = hosts_enabled && !json_object_get_boolean(hosts_enabled);
   if (local_disabled) {
-    m_printf(&p->hosts, "# smartdns-disable-local\n");
+    if (m_printf(&p->hosts, "# smartdns-disable-local\n")) goto buffer_error;
     J *ai_profiles = m_ai_group_profiles(m->config);
     for (size_t i = 0; i < json_object_array_length(groups); i++) {
       J *group = json_object_array_get_idx(groups, i);
@@ -752,54 +755,75 @@ int m_preview(struct manager *m, struct preview *p) {
       if (!m_bool(group, "enabled"))
         continue;
       const char *id = m_str(group, "id");
+      int failed = 0;
       if (m_bool(group, "ai_dns")) {
         unsigned profile = (unsigned)m_int(ai_profiles, id);
         p->ai_profiles |= UINT64_C(1) << profile;
-        m_printf(&p->hosts, "# smartdns-group-ai %s %u\n", id, profile);
+        failed = m_printf(&p->hosts, "# smartdns-group-ai %s %u\n", id, profile);
       } else if (*url)
-        m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", id, url);
+        failed = m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", id, url);
+      if (failed) {
+        json_object_put(ai_profiles);
+        goto buffer_error;
+      }
     }
     if (ai_profiles) json_object_put(ai_profiles);
   }
   json_object_array_sort(p->exclusions, value_compare);
   for (size_t i = 0; i < json_object_array_length(p->exclusions); i++)
-    m_printf(
+    if (m_printf(
         &p->hosts, "# smartdns-exclude %s\n",
-        json_object_get_string(json_object_array_get_idx(p->exclusions, i)));
+        json_object_get_string(json_object_array_get_idx(p->exclusions, i)))) goto buffer_error;
   keys = m_keys(p->entries, &length);
+  if (!keys) goto buffer_error;
   for (size_t i = 0; i < length; i++) {
     J *ips = m_get(p->entries, keys[i]);
     json_object_array_sort(ips, value_compare);
     for (size_t j = 0; j < json_object_array_length(ips); j++)
-      m_printf(&p->hosts, "%s %s\n",
+      if (m_printf(&p->hosts, "%s %s\n",
                json_object_get_string(json_object_array_get_idx(ips, j)),
-               keys[i]);
+               keys[i])) {
+        free(keys);
+        goto buffer_error;
+      }
   }
   free(keys);
   char seal[65];
   m_hash(p->hosts.data, p->hosts.size, seal);
-  m_printf(&p->hosts, "1.0.0.1 %.32s.snapshot.smartdns.example.com\n", seal);
+  if (m_printf(&p->hosts, "1.0.0.1 %.32s.snapshot.smartdns.example.com\n", seal))
+    goto buffer_error;
   m_hash(p->hosts.data, p->hosts.size, p->hash);
   char path[4096];
   m_path(m, path, "active.hosts");
   size_t old_size = 0;
   char *old_data = m_read(path, 64 << 20, &old_size);
+  if (!old_data) {
+    struct stat st;
+    if (!lstat(path, &st) || errno != ENOENT) {
+      m_error(m, "Не удалось прочитать действующий HOSTS для сравнения");
+      goto done;
+    }
+  }
   J *old =
       m_parse_hosts(m, old_data ? old_data : "", old_size, true, NULL, NULL);
   free(old_data);
   if (!old)
     goto done;
   keys = m_keys(old, &length);
+  if (!keys) { json_object_put(old); goto buffer_error; }
   for (size_t i = 0; i < length; i++)
     if (dns_service_marker(keys[i]))
       json_object_object_del(old, keys[i]);
   free(keys);
   p->diff = m_compare(old, p->entries);
-  m_flag(p->diff, "hosts_enabled", !local_disabled);
   json_object_put(old);
+  if (!p->diff) goto buffer_error;
+  m_flag(p->diff, "hosts_enabled", !local_disabled);
   result = 0;
+  goto done;
+buffer_error:
+  m_error(m, "Не удалось сформировать полный снимок HOSTS");
 done:
-  json_object_put(variants);
   json_object_put(sections);
   json_object_put(source_names);
   json_object_put(group_map);

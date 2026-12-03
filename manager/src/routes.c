@@ -183,6 +183,12 @@ static J *records(struct manager *m, const char *target) {
   m_add(v, "rows", rows);
   size_t n;
   char **keys = m_keys(p.entries, &n);
+  if (!keys) {
+    m_preview_free(&p);
+    json_object_put(v);
+    m_error(m, "Не хватает памяти для списка доменов");
+    return NULL;
+  }
   int total = 0;
   for (size_t i = 0; i < n; i++) {
     const char *domain = keys[i], *owner = m_str(p.owners, domain),
@@ -231,6 +237,39 @@ static J *records(struct manager *m, const char *target) {
   m_preview_free(&p);
   return v;
 }
+/* Compare saved groups with the last verified snapshot only when opening Groups. */
+static J *group_changes(struct manager *m) {
+  char file[4096];
+  m_path(m, file, "active-config.json");
+  J *active = m_json_file(file), *result = json_object_new_object();
+  J *changed = json_object_new_object();
+  m_add(result, "changed", changed);
+  m_flag(result, "known", active != NULL);
+  if (!active) return result;
+  m_flag(result, "hosts_enabled", !m_get(active, "hosts_enabled") || m_bool(active, "hosts_enabled"));
+  J *old_groups = m_get(active, "groups"), *groups = m_get(m->config, "groups");
+  for (size_t i = 0; groups && i < json_object_array_length(groups); i++) {
+    J *group = json_object_array_get_idx(groups, i), *old = NULL;
+    const char *id = m_str(group, "id");
+    for (size_t j = 0; old_groups && j < json_object_array_length(old_groups); j++) {
+      J *item = json_object_array_get_idx(old_groups, j);
+      if (!strcmp(m_str(item, "id"), id)) { old = item; break; }
+    }
+    if (!old || !json_object_equal(group, old)) m_flag(changed, id, true);
+  }
+  J *old_rules = m_get(active, "rule_groups"), *rules = m_get(m->config, "rule_groups");
+  for (unsigned pass = 0; pass < 2; pass++) {
+    J *left = pass ? rules : old_rules, *right = pass ? old_rules : rules;
+    if (!left) continue;
+    json_object_object_foreach(left, domain, value) {
+      const char *id = json_object_get_string(value);
+      if (strcmp(id, m_str(right, domain))) m_flag(changed, id, true);
+    }
+  }
+  json_object_put(active);
+  return result;
+}
+
 static int import_file(struct manager *m, const char *id, const char *data,
                        size_t n) {
   if (!m_id(id) || n > 8 << 20)
@@ -248,6 +287,51 @@ static int import_file(struct manager *m, const char *id, const char *data,
   m_path(m, path, rel);
   return m_write(path, data, n) ? m_error(m, "Не удалось сохранить импорт") : 0;
 }
+static J *import_source(struct manager *m, J *request) {
+  J *source = m_get(request, "source");
+  const char *id = m_str(source, "id"), *body = m_str(request, "content");
+  if (!m_id(id)) { m_error(m, "Неверный ID источника"); return NULL; }
+  char url[64], rel[96], path[4096], config_path[4096];
+  snprintf(url, sizeof(url), "local:%s", id);
+  J *next = m_copy(m->config), *sources = m_get(next, "sources");
+  if (!sources) { if (next) json_object_put(next); return NULL; }
+  for (size_t i = 0; i < json_object_array_length(sources); i++) {
+    J *entry = json_object_array_get_idx(sources, i);
+    if (!strcmp(m_str(entry, "id"), id) || !strcmp(m_str(entry, "url"), url)) {
+      m_error(m, "ID или файл уже используется другим источником");
+      goto fail;
+    }
+  }
+  m_text(source, "url", url);
+  json_object_array_add(sources, json_object_get(source));
+  if (m_validate(m, next)) goto fail;
+  snprintf(rel, sizeof(rel), "imports/%s.hosts", id);
+  m_path(m, path, rel);
+  bool exists = access(path, F_OK) == 0;
+  if (exists) {
+    size_t size;
+    char *prior = m_read(path, 8 << 20, &size);
+    bool same = prior && size == strlen(body) && !memcmp(prior, body, size);
+    free(prior);
+    if (!same) { m_error(m, "Файл с этим ID уже существует. Выберите другой ID"); goto fail; }
+  }
+  if (import_file(m, id, body, strlen(body))) goto fail;
+  m_path(m, config_path, "config.json");
+  if (m_json_save(config_path, next)) {
+    if (!exists) unlink(path);
+    m_error(m, "Не удалось сохранить источник");
+    goto fail;
+  }
+  json_object_put(m->config);
+  m->config = next;
+  m_text(m->state, "pending", "");
+  if (m_save(m) || m_update(m, false, id, false)) return NULL;
+  return json_object_new_string("Источник добавлен");
+fail:
+  json_object_put(next);
+  return NULL;
+}
+
 static J *engine_action(struct manager *m, J *a) {
   const char *command = m_str(a, "command"), *argument = m_str(a, "argument");
   if (!strcmp(command, "verify")) {
@@ -357,7 +441,7 @@ static J *action(struct manager *m, J *a) {
   if (!strcmp(name, "dns-catalog-refresh")) return m_ai_catalog_status(m, true);
   if (!strcmp(name, "dns-subscription-refresh"))
     return m_dns_subscription_status(m, m_str(a, "id"), true);
-  if (!strcmp(name, "preview") || !strcmp(name, "apply") ||
+  if (!strcmp(name, "preview") || !strcmp(name, "apply") || !strcmp(name, "apply-rules") ||
       !strcmp(name, "update")) {
     if (!strcmp(name, "update") &&
         m_update(m, m_bool(a, "force"), m_str(a, "id"), m_bool(a, "apply")))
@@ -365,6 +449,15 @@ static J *action(struct manager *m, J *a) {
     struct preview p;
     if (m_preview(m, &p))
       return NULL;
+    if (!strcmp(name, "apply-rules") &&
+        !(m_bool(m->config, "guard_changes") && m_bool(p.diff, "suspicious"))) {
+      int result = m_apply(m, &p, "");
+      m_preview_free(&p);
+      if (result) return NULL;
+      J *reply = json_object_new_object();
+      m_flag(reply, "applied", true);
+      return reply;
+    }
     if (!strcmp(name, "apply") && m_apply(m, &p, m_str(a, "hash"))) {
       m_preview_free(&p);
       return NULL;
@@ -408,6 +501,7 @@ static J *action(struct manager *m, J *a) {
     return result ? NULL
                   : json_object_new_string("Копия восстановлена и проверена");
   }
+  if (!strcmp(name, "import-source")) return import_source(m, a);
   if (!strcmp(name, "import")) {
     const char *data = m_str(a, "content");
     return import_file(m, m_str(a, "id"), data, strlen(data))
@@ -592,9 +686,8 @@ static int export_data(struct manager *m, const char *target,
   char *data = m_read(path, 32 << 20, &n);
   if (!data)
     return m_error(m, "Файл экспорта не найден");
-  int result = m_buffer(&r->body, data, n);
-  free(data);
-  return result;
+  r->body = (struct buffer){data, n, n + 1};
+  return 0;
 }
 void m_route(struct manager *m, const char *method, const char *target,
              const char *body, struct response *r) {
@@ -648,6 +741,8 @@ void m_route(struct manager *m, const char *method, const char *target,
     m_text(data, "marker", m->marker);
   } else if (!strcmp(method, "GET") && !strcmp(path, "/api/config"))
     data = m_copy(m->config);
+  else if (!strcmp(method, "GET") && !strcmp(path, "/api/group-changes"))
+    data = group_changes(m);
   else if (!strcmp(method, "GET") && !strcmp(path, "/api/ai-dns"))
     data = m_ai_status(m);
   else if (!strcmp(method, "GET") && !strcmp(path, "/api/dns-catalog"))

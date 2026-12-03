@@ -66,18 +66,23 @@ void m_hash(const void *data, size_t size, char out[65]) {
   for (unsigned i = 0; i < 32; i++)
     snprintf(out + 2 * i, 3, "%02x", digest[i]);
 }
+static int reserve_append(struct buffer *b, size_t n) {
+  const size_t limit = 64U << 20;
+  if (n > limit || b->size > limit - n) return -1;
+  size_t need = b->size + n + 1;
+  if (need <= b->capacity) return 0;
+  size_t cap = b->capacity + b->capacity / 2 + 256;
+  if (cap < need) cap = need;
+  if (cap > limit + 1) cap = limit + 1;
+  char *data = realloc(b->data, cap);
+  if (!data) return -1;
+  b->data = data;
+  b->capacity = cap;
+  return 0;
+}
 int m_buffer(struct buffer *b, const void *data, size_t n) {
-  if (n > 64 * 1024 * 1024 || b->size > 64 * 1024 * 1024 - n)
-    return -1;
-  if (b->size + n + 1 > b->capacity) {
-    size_t cap = (b->size + n + 1) * 3 / 2 + 256;
-    void *p = realloc(b->data, cap);
-    if (!p)
-      return -1;
-    b->data = p;
-    b->capacity = cap;
-  }
-  memcpy(b->data + b->size, data, n);
+  if (reserve_append(b, n)) return -1;
+  if (n) memcpy(b->data + b->size, data, n);
   b->size += n;
   b->data[b->size] = 0;
   return 0;
@@ -88,20 +93,18 @@ int m_printf(struct buffer *b, const char *format, ...) {
   va_copy(c, a);
   int n = vsnprintf(NULL, 0, format, c);
   va_end(c);
-  if (n < 0) {
+  if (n < 0 || reserve_append(b, (size_t)n)) {
     va_end(a);
     return -1;
   }
-  char *s = malloc((size_t)n + 1);
-  if (!s) {
-    va_end(a);
-    return -1;
-  }
-  vsnprintf(s, (size_t)n + 1, format, a);
+  int written = vsnprintf(b->data + b->size, (size_t)n + 1, format, a);
   va_end(a);
-  int r = m_buffer(b, s, (size_t)n);
-  free(s);
-  return r;
+  if (written != n) {
+    b->data[b->size] = 0;
+    return -1;
+  }
+  b->size += (size_t)n;
+  return 0;
 }
 char *m_read(const char *path, size_t limit, size_t *length) {
   FILE *f = fopen(path, "rb");
@@ -189,9 +192,12 @@ int m_write(const char *path, const void *data, size_t n) {
   }
   return r;
 }
+/* Persist only JSON that the same binary can read back during recovery. */
+#define MANAGER_JSON_LIMIT (32U << 20)
 int m_json_save(const char *p, J *v) {
-  const char *s = json_object_to_json_string_ext(v, JSON_C_TO_STRING_PRETTY);
-  return s ? m_write(p, s, strlen(s)) : -1;
+  size_t size = 0;
+  const char *s = json_object_to_json_string_length(v, JSON_C_TO_STRING_PRETTY, &size);
+  return s && size <= MANAGER_JSON_LIMIT ? m_write(p, s, size) : -1;
 }
 J *m_json_parse(const char *s) {
   struct json_tokener *t = json_tokener_new();
@@ -209,7 +215,7 @@ J *m_json_parse(const char *s) {
 }
 J *m_json_file(const char *p) {
   size_t n;
-  char *s = m_read(p, 32 << 20, &n);
+  char *s = m_read(p, MANAGER_JSON_LIMIT, &n);
   if (!s || memchr(s, 0, n)) {
     free(s);
     return NULL;
@@ -551,8 +557,8 @@ char **m_keys(J *o, size_t *n) {
   qsort(keys, *n, sizeof(*keys), key_cmp);
   return keys;
 }
-int m_exec(const char *path, char *const argv[], struct buffer *out,
-           unsigned seconds) {
+int m_exec_env(const char *path, char *const argv[], char *const envp[],
+               struct buffer *out, unsigned seconds) {
   int pipefd[2];
   if (pipe(pipefd))
     return -1;
@@ -571,7 +577,8 @@ int m_exec(const char *path, char *const argv[], struct buffer *out,
     dup2(pipefd[1], 2);
     close(pipefd[0]);
     close(pipefd[1]);
-    execvp(path, argv);
+    if (envp) execve(path, argv, envp);
+    else execvp(path, argv);
     _exit(127);
   }
   close(pipefd[1]);
@@ -611,6 +618,9 @@ int m_exec(const char *path, char *const argv[], struct buffer *out,
       incomplete = true;
   close(pipefd[0]);
   return !incomplete && status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+int m_exec(const char *path, char *const argv[], struct buffer *out, unsigned seconds) {
+  return m_exec_env(path, argv, NULL, out, seconds);
 }
 void m_query_parameter(const char *url, const char *key, char *out,
                        size_t cap) {

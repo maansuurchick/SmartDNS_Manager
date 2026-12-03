@@ -30,6 +30,25 @@ static int run_command(struct installation *i, const char *path, const char *a,
                        out && out->data ? out->data : "")
              : 0;
 }
+/* The firmware CLI must load KeeneticOS libraries even when the installer
+   was started by an Entware shell. Leave Entware tools' environment intact. */
+static int run_ndm(const char *path, const char *command, struct buffer *out) {
+  char *args[] = {(char *)path, strstr(path, "ndmq") ? "-p" : "-c", (char *)command, NULL};
+  if (!strncmp(path, "/opt/", 5) || (!getenv("LD_LIBRARY_PATH") && !getenv("LD_PRELOAD")))
+    return m_exec(path, args, out, 45);
+  extern char **environ;
+  size_t count = 0;
+  while (environ[count]) count++;
+  char **env = calloc(count + 1, sizeof(*env));
+  if (!env) return -1;
+  size_t used = 0;
+  for (size_t i = 0; i < count; i++)
+    if (strncmp(environ[i], "LD_LIBRARY_PATH=", 16) && strncmp(environ[i], "LD_PRELOAD=", 11))
+      env[used++] = environ[i];
+  int result = m_exec_env(path, args, env, out, 45);
+  free(env);
+  return result;
+}
 static int ndm(struct installation *i, const char *command,
                struct buffer *out) {
   const char *paths[] = {"/bin/ndmc",      "/usr/sbin/ndmc", "/usr/bin/ndmc",
@@ -39,8 +58,9 @@ static int ndm(struct installation *i, const char *command,
     if (!access(paths[n], X_OK)) {
       struct buffer own = {0};
       struct buffer *result = out ? out : &own;
-      int r = run_command(i, paths[n], strstr(paths[n], "ndmq") ? "-p" : "-c",
-                          command, NULL, result);
+      int r = run_ndm(paths[n], command, result);
+      if (r) m_error(&i->m, "Команда %s не выполнена: %.250s", paths[n],
+                     result->data ? result->data : "");
       if (!r && result->data &&
           (strstr(result->data, "error[") ||
            strstr(result->data, "command failed") ||

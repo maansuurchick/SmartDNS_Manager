@@ -15,9 +15,11 @@ import sys
 import tempfile
 import zipfile
 
+from project_version import VERSION
+
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "work/engineering"
-VERSION = re.search(r"project\(smartdns_core VERSION ([\d.]+)", (ROOT / "core/CMakeLists.txt").read_text())[1]
+
 PYTHON = sys.executable
 
 

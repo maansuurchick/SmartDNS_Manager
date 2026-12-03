@@ -373,7 +373,7 @@ static void *scheduler(void *context) {
       next = dns_now_ms() + 60000;
       pthread_mutex_lock(&m->lock);
       if (m_bool(m->config, "auto_update")) {
-        J *sources = m_copy(m_get(m->config, "sources"));
+        J *sources = json_object_get(m_get(m->config, "sources"));
         bool updated = false;
         for (size_t i = 0; i < json_object_array_length(sources) && !m->stop;
              i++) {

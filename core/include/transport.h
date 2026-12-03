@@ -8,7 +8,8 @@
 
 struct upstream_health {
     uint64_t checks, failures, latency_ms, timeouts;
-    unsigned connect_ms;
+    unsigned connect_ms, probe_average_ms;
+    uint8_t probe_samples, faster_probes;
     bool timed_out, reused, connected, certificate_error;
     time_t checked, last_success, last_failure;
     bool failed;
@@ -25,6 +26,13 @@ struct upstream {
     struct upstream_health health;
     bool short_idle, public_only;
 };
+struct pool_choice {
+    size_t index;
+    uint64_t switched_ms;
+    const char *reason;
+};
+void upstream_select(struct pool_choice *choice, struct upstream *servers, size_t count,
+                     size_t measured, uint64_t now);
 struct bootstrap_servers {
     const char **addresses;
     size_t count;
