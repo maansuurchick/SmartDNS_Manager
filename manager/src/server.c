@@ -105,11 +105,18 @@ static bool router_authority(int fd, const char *host, size_t size, bool allow_l
   return n > 0 && (size_t)n < sizeof(authority) && size == (size_t)n &&
       !strncasecmp(host, authority, size);
 }
-static bool panel_origin(const char *origin, size_t size, const char *host, size_t host_size) {
-  const char scheme[] = "http://";
-  size_t prefix = sizeof(scheme) - 1;
+static bool panel_origin(const char *origin, size_t size, const char *host, size_t host_size,
+                         const char *scheme) {
+  size_t prefix = strlen(scheme);
   return size == prefix + host_size && !memcmp(origin, scheme, prefix) &&
       !strncasecmp(origin + prefix, host, host_size);
+}
+static bool reverse_proxy_enabled(struct manager *m) {
+  pthread_mutex_lock(&m->lock);
+  J *value = m_get(m->config, "reverse_proxy");
+  bool enabled = json_object_is_type(value, json_type_boolean) && json_object_get_boolean(value);
+  pthread_mutex_unlock(&m->lock);
+  return enabled;
 }
 static bool json_content_type(const char *value, const char *end) {
   if (memchr(value, ',', (size_t)(end - value))) return false;
@@ -279,12 +286,19 @@ static void serve_client(struct http_pool *pool, int fd) {
   bool api = !strncmp(target, "/api/", 5);
   bool update = !strncmp(target, "/api/manager-update/", 20);
   bool numeric_only = !strcmp(target, "/api/manager-update/uninstall");
-  if (api && (!host || host_duplicate ||
-              !router_authority(fd, host, host_size, !numeric_only) ||
-              !fetch_site || origin_duplicate ||
-              (origin && !panel_origin(origin, origin_size, host, host_size)))) {
-    api_reject(&response, 403, "Откройте панель по IP-адресу роутера и повторите запрос");
-    goto reply;
+  if (api) {
+    if (!host_size || host_duplicate || !fetch_site || origin_duplicate) {
+      api_reject(&response, 403, "Запрос к панели отклонён");
+      goto reply;
+    }
+    bool http_origin = !origin || panel_origin(origin, origin_size, host, host_size, "http://");
+    bool direct = http_origin && router_authority(fd, host, host_size, !numeric_only);
+    if (!direct && (numeric_only ||
+        (!http_origin && !panel_origin(origin, origin_size, host, host_size, "https://")) ||
+        !reverse_proxy_enabled(pool->manager))) {
+      api_reject(&response, 403, "Откройте панель по IP-адресу роутера и повторите запрос");
+      goto reply;
+    }
   }
   if (update) {
     bool approved = update_header;

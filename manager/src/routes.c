@@ -763,6 +763,28 @@ void m_route(struct manager *m, const char *method, const char *target,
     }
     data = json_object_new_object();
     m_flag(data, "saved", !failed);
+  } else if (!strcmp(method, "PUT") && !strcmp(path, "/api/panel-access")) {
+    J *enabled = m_get(input, "reverse_proxy");
+    if (!json_object_is_type(enabled, json_type_boolean))
+      failed = m_error(m, "Ожидается переключатель доступа через прокси");
+    else {
+      char file[4096];
+      m_path(m, file, "config.json");
+      J *previous = json_object_get(m_get(m->config, "reverse_proxy"));
+      bool value = json_object_get_boolean(enabled);
+      m_flag(m->config, "reverse_proxy", value);
+      failed = m_json_save(file, m->config);
+      if (failed) {
+        if (previous)
+          m_add(m->config, "reverse_proxy", previous);
+        else
+          json_object_object_del(m->config, "reverse_proxy");
+      } else {
+        if (previous)
+          json_object_put(previous);
+        data = json_object_new_boolean(value);
+      }
+    }
   } else if (!strcmp(method, "GET") && !strcmp(path, "/api/runtime")) {
     struct buffer address = {0}, snapshot = {0};
     m_printf(&address, "/snapshot%s", query ? query : "?limit=10");

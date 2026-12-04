@@ -13,6 +13,8 @@ static int fake_exec(const char *, char *const[], struct buffer *, unsigned);
 static J *fake_ipc(struct manager *, const char *, const char *, J *);
 static J *fake_profile(struct manager *);
 static int fake_list(struct manager *, const char *, J *, bool, struct buffer *, J **, int *);
+static uint64_t fake_now(void) { return 60000; }
+#define dns_now_ms fake_now
 #define upstream_exchange fake_dns
 #define m_https_probe fake_https
 #define m_exec fake_exec
@@ -20,6 +22,7 @@ static int fake_list(struct manager *, const char *, J *, bool, struct buffer *,
 #define m_profile fake_profile
 #define m_fetch_dns_list fake_list
 #include "../../manager/src/ai_dns.c"
+#undef dns_now_ms
 #undef upstream_exchange
 #undef m_https_probe
 #undef m_exec
@@ -35,8 +38,11 @@ static bool full_down, reserve_down, ipv6_only, ipv6_block, service_down;
 static uint64_t signal_ms;
 static unsigned sample_rcode;
 static bool mixed_region;
+static enum evidence grok_evidence=AI_CONFIRMED;
 static const char sample_name[] = "ws.chatgpt.com";
 static const char *running_url = "";
+static const char grok_url[] = "tls://grok.example.net";
+static bool grok_phase;
 static unsigned fetched;
 static const char catalog_fixture[] = "{\"schema\":2,\"providers\":[{\"id\":\"full\",\"name\":\"Full\","
     "\"endpoints\":[{\"protocol\":\"doh\",\"url\":\"https://full.example.net/dns-query\"}]}]}";
@@ -98,23 +104,38 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
     } else if (strstr(url, "generativelanguage.googleapis.com")) {
         *status = 400;
         assert(!m_buffer(body, "API_KEY_INVALID", 15));
+    } else if (strstr(url, "grok.com/rest/app-chat/conversations")) {
+        const char *reply = "{\"code\":16,\"message\":\"No credentials presented. [WKE=unauthenticated:no-credentials]\"}";
+        *status = 401;
+        if (grok_evidence == AI_BLOCKED) {
+            *status = 403;
+            reply = "<p>This service is not available in your region.</p>";
+        } else if (grok_evidence == AI_UNKNOWN) {
+            *status = 403;
+            *challenge = true;
+            reply = "<title>Just a moment...</title>";
+        } else if (grok_evidence == AI_FAILED) reply = "{\"error\":\"unauthorized\"}";
+        assert(!m_buffer(body, reply, strlen(reply)));
     } else {
         assert(!body);
         *status = 403;
         *challenge = true;
-        if (strstr(url, "gemini.google.com")) *status = 200;
+        if (strstr(url, "gemini.google.com") || strstr(url, "grok.com")) {
+            *status = 200;
+            *challenge = false;
+        }
     }
     return 0;
 }
 
 static int fake_exec(const char *path, char *const args[], struct buffer *out, unsigned limit) {
     assert(!strcmp(path, "/proc/self/exe") && !strcmp(args[1], "ai-dns-scan") &&
-           !strcmp(args[4], "7") && limit == AI_SCAN_SECONDS);
+           !strcmp(args[4], grok_phase ? "79" : "7") && limit == AI_SCAN_SECONDS);
     scans++;
     if (signal_ms) assert(args[5] && !strcmp(args[5], sample_name) && !strcmp(args[6], "65"));
     else assert(!args[5]);
     J *row = json_object_new_object();
-    m_text(row, "url", full);
+    m_text(row, "url", grok_phase ? grok_url : full);
     m_text(row, "phase", "ready");
     m_num(row, "next", time(NULL) + AI_HEALTH_SECONDS);
     const char *data = json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN);
@@ -129,6 +150,7 @@ static J *fake_ipc(struct manager *m, const char *method, const char *path, J *b
     if (!strcmp(path, "/ai-profiles")) {
         m_num(reply, "profiles", 1U << 7);
         m_text(reply, "7", running_url);
+        if (grok_phase) m_num(reply, "profiles_grok", UINT64_C(1) << 39);
         if (signal_ms) {
             J *errors = json_object_new_object(), *sample = json_object_new_object();
             m_text(sample, "name", sample_name);
@@ -275,8 +297,31 @@ int main(void) {
     mixed_region = false;
     json_object_put(catalog);
     assert(dns_ai_profile("0") == 0 && dns_ai_profile("39") == 39);
-    assert(dns_ai_profile("40") == DNS_AI_PROFILE_COUNT && dns_ai_profile("32") == DNS_AI_PROFILE_COUNT &&
+    assert(dns_ai_profile("40") == 40 && dns_ai_profile("64") == 64 && dns_ai_profile("79") == 79 &&
+           dns_ai_profile("80") == DNS_AI_PROFILE_COUNT && dns_ai_profile("32") == DNS_AI_PROFILE_COUNT &&
            dns_ai_profile("07") == DNS_AI_PROFILE_COUNT);
+    assert(dns_ai_profile_id(7, 4) == 39 && dns_ai_profile_id(8, 3) == 64 && dns_ai_services(79) == 15);
+    assert(m_ai_route("quic://resolver.example.net", 64) &&
+           !m_ai_route("https://resolver.example.net/dns-query", 64));
+    assert(domain_profile("*.grok.com") == DNS_AI_GROK && domain_profile("assets.grokusercontent.com") == DNS_AI_GROK &&
+           domain_profile("accounts.spacexsi.com") == DNS_AI_GROK && domain_profile("us.api.x.ai") == DNS_AI_GROK &&
+           !domain_profile("notgrok.com") && !domain_profile("x.com"));
+    J *groups = m_json_parse("{\"groups\":[{\"id\":\"mixed\",\"ai_dns\":true,\"ai_transport\":\"doq\"},"
+        "{\"id\":\"previous\",\"ai_dns\":true,\"ai_transport\":\"dot\"}],\"rule_groups\":{"
+        "\"*.grok.com\":\"mixed\",\"*.chatgpt.com\":\"mixed\",\"claude.ai\":\"previous\"}}");
+    J *group_profiles = m_ai_group_profiles(groups);
+    assert(m_int(group_profiles, "mixed") == 65 && m_int(group_profiles, "previous") == 34);
+    json_object_put(group_profiles);
+    json_object_put(groups);
+    struct ai_probe grok;
+    for (unsigned proof = AI_FAILED; proof <= AI_BLOCKED; proof++) {
+        grok_evidence = (enum evidence)proof;
+        assert(candidate_score(&m, full, 40, &boot, wire, &grok, NULL, false) == (proof == AI_CONFIRMED));
+        assert(grok.services[3] == (enum evidence)proof);
+        assert(candidate_score(&m, full, 41, &boot, wire, &grok, NULL, false) == (proof == AI_CONFIRMED));
+        assert(grok.services[0] == AI_CONFIRMED);
+    }
+    grok_evidence = AI_CONFIRMED;
     assert(m_ai_route("h3://resolver.example.net:9443/dns-query", 9));
     assert(!m_ai_route("https://resolver.example.net/dns-query", 9));
     assert(!m_ai_url("h3://resolver.example.net") && !m_ai_url("h3://resolver.example.net:0/dns-query") &&
@@ -333,13 +378,14 @@ int main(void) {
     m.config = m_json_parse("{\"hosts_enabled\":false,\"groups\":["
         "{\"id\":\"ai\",\"enabled\":true,\"ai_dns\":true}],"
         "\"rule_groups\":{\"chatgpt.com\":\"ai\",\"*.claude.ai\":\"ai\",\"gemini.google.com\":\"ai\"}}");
-    assert(m_ai_apply_ready(&m, 1U << 7));
+    struct dns_ai_profiles profiles = {.legacy = UINT64_C(1) << 7};
+    assert(m_ai_apply_ready(&m, profiles));
     m_ai_tick(&m);
-    assert(!m_ai_apply_ready(&m, 1U << 7) && scans == 1 && reloads == 1);
+    assert(!m_ai_apply_ready(&m, profiles) && scans == 1 && reloads == 1);
     m_ai_tick(&m);
     assert(scans == 1 && reloads == 1);
     m.ai_checked_ms[7] = 0;
-    signal_ms = dns_now_ms();
+    signal_ms = fake_now();
     m_ai_tick(&m);
     assert(scans == 2 && reloads == 1);
     m_ai_tick(&m);
@@ -347,6 +393,21 @@ int main(void) {
     J *status = m_ai_status(&m);
     assert(!strcmp(m_str(m_get(status, "ai"), "phase"), "ready"));
     json_object_put(status);
+    json_object_put(m.config);
+    m.config = m_json_parse("{\"hosts_enabled\":false,\"groups\":["
+        "{\"id\":\"mixed\",\"enabled\":true,\"ai_dns\":true,\"ai_transport\":\"dot\"}],"
+        "\"rule_groups\":{\"chatgpt.com\":\"mixed\",\"claude.ai\":\"mixed\","
+        "\"gemini.google.com\":\"mixed\",\"grok.com\":\"mixed\"}}");
+    signal_ms = 0;
+    grok_phase = true;
+    dns_ai_profiles_add(&profiles, 79);
+    assert(m_ai_apply_ready(&m, profiles));
+    m_ai_tick(&m);
+    assert(scans == 3 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
+    J *stored = read_small(&m, AI_STATE);
+    assert(!strcmp(m_str(m_get(stored, "7"), "url"), full) &&
+           !strcmp(m_str(m_get(stored, "79"), "url"), grok_url));
+    json_object_put(stored);
     json_object_put(m.config);
     pthread_mutex_destroy(&m.lock);
     char path[4096];

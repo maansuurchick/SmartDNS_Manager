@@ -32,4 +32,4 @@ aside{overflow:hidden}aside>.brand,aside>.nav-label,aside>.side-note{flex-shrink
 .diagnostic-stats-grid td:first-child{overflow-wrap:anywhere}
 .diagnostic-stats-grid thead{position:sticky;top:0;background:var(--panel)}
 
-@media(min-width:1101px){.rule-group-grid{grid-auto-rows:1fr}}
+.rule-group-grid{align-items:start}

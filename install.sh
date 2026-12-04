@@ -2,7 +2,7 @@
 # SmartDNS Manager installer. SPDX-License-Identifier: MIT
 set -eu
 PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
-VERSION=0.9.5
+VERSION=0.9.6
 REPO=shurshick/SmartDNS_Manager
 action=install
 case "${1:-}" in
@@ -51,21 +51,25 @@ case "$(uname -m)" in
  armv7l|armv7*) arch=armv7;;
  x86_64|amd64) arch=amd64;;
  mips|mipsel|mipsle)
-  for cmd in od dd; do command -v "$cmd" >/dev/null 2>&1 || die "нужна команда $cmd"; done
-  # ELF EI_DATA is byte 5. BusyBox od -b prints the offset and then octal bytes.
-  endian=$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null | od -b | awk 'NR == 1 {print $2}')
-  case "$endian" in 001) arch=mipsle;; 002) arch=mips;; *) die 'не определён порядок байтов MIPS';; esac;;
+  command -v dd >/dev/null 2>&1 || die 'нужна команда dd'
+  # ELF EI_DATA is byte 5. Compare the raw byte using the shell's printf.
+  endian=$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null) || die 'не удалось прочитать заголовок /bin/sh'
+  case "$endian" in
+   "$(printf '\001')") arch=mipsle;;
+   "$(printf '\002')") arch=mips;;
+   *) die 'не определён порядок байтов MIPS';;
+  esac;;
  *) die 'процессор не поддерживается';;
 esac
 expected=$(case "$platform-$arch" in
- keenetic-arm64) echo 'e591a1cb3c911f777d2140c8e1dc66de093e8dc7149ecd8a039acb349fd6232d';;
- keenetic-mips) echo '4bdd955e1cf8ce7aebaf6a9cfb20bf1178b8ca7bfa81399f5a074603f85fe993';;
- keenetic-mipsle) echo 'b01a812eaa713ca5061ef2787049cffab1096b880aaa6a942781046afc9b43aa';;
- openwrt-amd64) echo '9a31f59e369e669e48a5f9e98572cd21afb25c62ad0d8acb6812212696bd3892';;
- openwrt-arm64) echo '8af771201836341da29fd3fa4d16eab9caa8dfd9b7acdb58aeaee6d56ed41417';;
- openwrt-armv7) echo '3e5f898f75343e44d38f5dc4b1f73ced0309ea6cb2a5d54c3526bfa8878bb651';;
- openwrt-mips) echo '919d96b7ed17b6a55dfcbadac8cf5840b162d47d2b723a84cab754d961b379c0';;
- openwrt-mipsle) echo 'de690c924671f85287e561007bd7a49ef6c8fb7e7e9b58e4a3dd94f443073074';;
+ keenetic-arm64) echo '7dcf7b2b1810b2a9fe8fbd5dce5197ddc2e75073a1df28ed3d700c13fd499dfc';;
+ keenetic-mips) echo '8917d76c219a7f5617b8550aca4144cab45e26caa8735a9b6b12122e548fcc8d';;
+ keenetic-mipsle) echo '47dc1b4e4ff95e41849dee18d02eb0f3649e18797c2c68a3b6a1bcc1a6abdfdc';;
+ openwrt-amd64) echo 'dee21dee7738433ff1a70c93fc4b42b9653a4e6a0d2e2dec6898ca3f12bcd8a5';;
+ openwrt-arm64) echo 'e264c8f5dfd14a0df0d2fa466b636032311f25a7c444b0c1abedaacb7b1568dd';;
+ openwrt-armv7) echo '3266ec4063490f879168ec673a90d475f7b45d8afa5e8ee4366f7704993c1ef5';;
+ openwrt-mips) echo 'a17d62be78e39ec150800cf8d38056bc993e5b8662dde50efe6602c30acc06d7';;
+ openwrt-mipsle) echo 'f916d735749d3ba42d3c9c80e45fa70b4ddb6c743ece689a77377016832ad0ed';;
  *) die 'для этой платформы и архитектуры нет пакета';;
 esac)
 lan=${SDM_LAN_IP:-${1:-}}

@@ -86,6 +86,27 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,removal,'POST',confirmed,expected=403,headers={**trusted,'Host':'example.test'})
   request(base,removal,'POST',confirmed,expected=403,headers={**trusted,'Sec-Fetch-Site':'cross-site'})
   request(base,removal,'POST',confirmed,expected=409,headers=trusted)
+  access='/api/panel-access'; proxy={'Host':'panel.example.test:8443'}
+  proxied={**proxy,'Origin':'https://panel.example.test:8443','Sec-Fetch-Site':'same-origin'}
+  assert request(base,'/api/config')['reverse_proxy'] is False
+  request(base,access,'PUT',{'reverse_proxy':'true'},expected=400)
+  request(base,access,'PUT',{'reverse_proxy':True},expected=403,headers=proxied)
+  assert request(base,access,'PUT',{'reverse_proxy':True}) is True
+  assert json.loads((data/'config.json').read_text())['reverse_proxy'] is True
+  assert request(base,'/api/status',headers=proxy)['version']==VERSION
+  request(base,'/api/cache','POST',{},headers=proxied)
+  for headers in ({'Origin':'https://other.example.test:8443'},
+                  {'Origin':'https://panel.example.test'},
+                  {'Sec-Fetch-Site':'cross-site'}):
+   request(base,'/api/cache','POST',{},expected=403,headers={**proxied,**headers})
+  request(base,'/api/cache','POST',{},expected=415,headers={**proxied,'Content-Type':'text/plain'})
+  request(base,removal,'POST',confirmed,expected=403,headers={**proxied,**trusted})
+  assert request(base,access,'PUT',{'reverse_proxy':False},headers=proxied) is False
+  assert json.loads((data/'config.json').read_text())['reverse_proxy'] is False
+  request(base,'/api/status',expected=403,headers=proxy)
+  legacy=request(base,'/api/config');legacy.pop('reverse_proxy')
+  request(base,'/api/config','PUT',legacy)
+  request(base,'/api/status',expected=403,headers=proxy)
   cfg=request(base,'/api/config');original=copy.deepcopy(cfg)
   assert [(s['id'],s['name']) for s in cfg['sources']]==[
    ('russiafancy','RussiaFancyLists Smart'),('astracat','AstraCat')]

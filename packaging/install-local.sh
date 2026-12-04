@@ -16,9 +16,14 @@ case "$(uname -m)" in
  armv7l|armv7*) arch=armv7;;
  x86_64|amd64) arch=amd64;;
  mips|mipsel|mipsle)
-  # ELF EI_DATA is byte 5. BusyBox od -b prints the offset and then octal bytes.
-  endian=$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null | od -b | awk 'NR == 1 {print $2}')
-  case "$endian" in 001) arch=mipsle;; 002) arch=mips;; *) echo 'РќРµ РѕРїСЂРµРґРµР»С‘РЅ РїРѕСЂСЏРґРѕРє Р±Р°Р№С‚РѕРІ MIPS'; exit 1;; esac;;
+  command -v dd >/dev/null 2>&1 || { echo 'Нужна команда dd' >&2; exit 1; }
+  # ELF EI_DATA is byte 5. Compare the raw byte using the shell's printf.
+  endian=$(dd if=/bin/sh bs=1 skip=5 count=1 2>/dev/null) || { echo 'Не удалось прочитать заголовок /bin/sh' >&2; exit 1; }
+  case "$endian" in
+   "$(printf '\001')") arch=mipsle;;
+   "$(printf '\002')") arch=mips;;
+   *) echo 'Не определён порядок байтов MIPS' >&2; exit 1;;
+  esac;;
  *) echo 'РђСЂС…РёС‚РµРєС‚СѓСЂР° РЅРµ РїРѕРґРґРµСЂР¶РёРІР°РµС‚СЃСЏ' >&2; exit 1;;
 esac
 version=$(cat "$here/VERSION")

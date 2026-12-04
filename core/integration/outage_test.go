@@ -26,6 +26,7 @@ func TestProfileOutageRecovery(t *testing.T) {
 	releaseProbe := make(chan struct{})
 	groupStarted := make(chan struct{}, 1)
 	releaseGroup := make(chan struct{})
+	var groupRecovery atomic.Bool
 	var requests [3]atomic.Int64
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wire, _ := io.ReadAll(r.Body)
@@ -52,7 +53,7 @@ func TestProfileOutageRecovery(t *testing.T) {
 			<-r.Context().Done()
 			return
 		}
-		if q.Question[0].Name == "recover.chat.test." {
+		if i == 0 && groupRecovery.CompareAndSwap(true, false) {
 			groupStarted <- struct{}{}
 			select {
 			case <-releaseGroup:
@@ -256,38 +257,96 @@ func TestProfileOutageRecovery(t *testing.T) {
 		if got := counts(); got != [3]int64{beforeReplies[0] + 3, beforeReplies[1], beforeReplies[2]} {
 			t.Fatalf("group DNS replies triggered retries or failover: %v -> %v", beforeReplies, got)
 		}
-		offline.Store(true)
-		if lookup("fail.chat.test") != dns.RcodeServerFailure || lookup("fail.gem.test") != dns.RcodeServerFailure {
-			t.Fatal("expected failures from both groups")
+		for i := 0; i < 2; i++ {
+			reply, elapsed, err := client.Exchange(new(dns.Msg).SetQuestion("silent.chat.test.", dns.TypeA), address)
+			if err != nil || reply.Rcode != dns.RcodeServerFailure || elapsed < 3500*time.Millisecond || elapsed > 5500*time.Millisecond {
+				t.Fatalf("silent resolver: %v after %v, %v", reply, elapsed, err)
+			}
 		}
 		before := counts()
-		burst(t, "chat.test", "gem.test")
-		if counts() != before {
-			t.Fatal("groups did not share the cooldown")
+		groupRecovery.Store(true)
+		const requestsDuringRecovery = 40
+		results := make(chan error, requestsDuringRecovery)
+		for i := 0; i < cap(results); i++ {
+			go func(i int) {
+				name := fmt.Sprintf("wait-%d.%s.", i, []string{"chat.test", "gem.test"}[i%2])
+				dnsClient := &dns.Client{Timeout: 5 * time.Second}
+				if i%3 == 0 {
+					dnsClient.Net = "tcp"
+				}
+				reply, _, err := dnsClient.Exchange(new(dns.Msg).SetQuestion(name, dns.TypeA), address)
+				if err == nil && (reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1) {
+					err = fmt.Errorf("%s: %s (%d answers)", name, dns.RcodeToString[reply.Rcode], len(reply.Answer))
+				}
+				results <- err
+			}(i)
 		}
-		if lookup("alive.claude.test") != dns.RcodeSuccess || lookup("ordinary.test") != dns.RcodeSuccess {
-			t.Fatal("unrelated endpoint or ordinary DNS was blocked")
-		}
-		time.Sleep(2100 * time.Millisecond)
-		offline.Store(false)
-		result := make(chan int, 1)
-		go func() { result <- lookup("recover.chat.test") }()
 		select {
 		case <-groupStarted:
 		case <-time.After(2 * time.Second):
 			t.Fatal("group recovery did not start")
 		}
-		burst(t, "gem.test", "chat.test")
+		if lookup("alive.claude.test") != dns.RcodeSuccess || lookup("ordinary.test") != dns.RcodeSuccess {
+			t.Fatal("unrelated endpoint or ordinary DNS was blocked")
+		}
+		select {
+		case err := <-results:
+			t.Fatalf("group request finished before recovery: %v", err)
+		case <-time.After(250 * time.Millisecond):
+		}
+		if got := counts()[0]; got != before[0]+1 {
+			t.Fatalf("expected one recovery exchange for both groups, got %d", got-before[0])
+		}
 		close(releaseGroup)
-		if <-result != dns.RcodeSuccess || counts()[0] != before[0]+1 {
-			t.Fatal("expected exactly one shared recovery exchange")
+		for i := 0; i < cap(results); i++ {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := counts()[0]; got != before[0]+requestsDuringRecovery {
+			t.Fatalf("expected one upstream exchange per distinct request, got %d", got-before[0])
 		}
 		if lookup("restored.gem.test") != dns.RcodeSuccess || lookup("restored.chat.test") != dns.RcodeSuccess {
 			t.Fatal("both groups must resume immediately")
 		}
-		reply, elapsed, err := client.Exchange(new(dns.Msg).SetQuestion("silent.chat.test.", dns.TypeA), address)
-		if err != nil || reply.Rcode != dns.RcodeServerFailure || elapsed < 3500*time.Millisecond || elapsed > 5500*time.Millisecond {
-			t.Fatalf("silent resolver: %v after %v, %v", reply, elapsed, err)
+		timeouts := make(chan bool, 2)
+		for i := 0; i < cap(timeouts); i++ {
+			go func() {
+				reply, _, err := client.Exchange(new(dns.Msg).SetQuestion("silent.chat.test.", dns.TypeA), address)
+				timeouts <- err == nil && reply.Rcode == dns.RcodeServerFailure
+			}()
+		}
+		for i := 0; i < cap(timeouts); i++ {
+			if !<-timeouts {
+				t.Fatal("persistent outage did not start")
+			}
+		}
+		offline.Store(true)
+		before = counts()
+		const persistentRequests = 16
+		durations := make(chan time.Duration, persistentRequests)
+		for i := 0; i < persistentRequests; i++ {
+			go func(i int) {
+				name := fmt.Sprintf("persistent-%d.chat.test.", i)
+				reply, elapsed, err := client.Exchange(new(dns.Msg).SetQuestion(name, dns.TypeA), address)
+				if err != nil || reply.Rcode != dns.RcodeServerFailure {
+					durations <- 0
+					return
+				}
+				durations <- elapsed
+			}(i)
+		}
+		longest := time.Duration(0)
+		for i := 0; i < persistentRequests; i++ {
+			elapsed := <-durations
+			if elapsed == 0 || elapsed > 5*time.Second {
+				t.Fatalf("persistent outage must return SERVFAIL within its budget, got %v", elapsed)
+			}
+			longest = max(longest, elapsed)
+		}
+		// An HTTPS exchange can reconnect once after a failed reused session.
+		if retries := counts()[0] - before[0]; retries < 1 || retries > 6 || longest < 3500*time.Millisecond {
+			t.Fatalf("persistent outage: %d recovery exchanges, longest query %v", retries, longest)
 		}
 	})
 }

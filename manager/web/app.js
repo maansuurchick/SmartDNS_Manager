@@ -143,6 +143,7 @@ function ipSettings(){
 async function settings(){
  const backups=await api('backups');
  $('#content').innerHTML=`${managerUpdatePanel()}<section class="panel"><h2>Резервные копии</h2><div class="actions">${btn('Создать копию','backup','primary')}${link('Экспорт архива','archive')}${link('Экспорт настроек','config')}${link('Экспорт HOSTS','hosts')}</div>${table(['Копия','Размер','Действия'],backups.map(b=>`<tr><td>${date(b.time)}</td><td>${Math.round(b.size/1024)} КБ</td><td><div class="actions">${btn('Восстановить','restore:'+b.id,'small')}${link('JSON','backup',b.id)}</div></td></tr>`).join(''))}<form id="restore-form"><label>Восстановить snapshot.json или экспорт настроек<input type="file" name="file" accept=".json" required></label><button>Проверить файл и восстановить</button></form><p class="muted">Архив содержит snapshot.json. Для восстановления сначала извлеките его.</p></section><details class="panel"><summary>Дополнительно</summary><section class="panel"><h2>Обслуживание</h2><div class="actions">${btn('Использовать встроенный DNS-список','builtin')}${btn('Сбросить настройки менеджера','reset','danger')}</div><p class="muted">Встроенный снимок становится отдельным локальным источником. Ручные правила и исключения сохраняются. Сброс не меняет настройки DNS роутера.</p><p class="muted">Адрес панели: ${esc(cfg.listen)}. Чтобы сменить порт, измените listen в экспортированном config.json, импортируйте его и перезапустите менеджер.</p></section>${managerRemovalPanel()}</details>`;
+ $('#content').insertAdjacentHTML('afterbegin',`<section class="panel"><h2>Доступ к панели</h2>${toggle('reverse_proxy','Разрешить доступ через обратный прокси',cfg.reverse_proxy===true)}<p class="muted">Для доступа по внешнему адресу настройте HTTPS и авторизацию на прокси. У панели собственного пароля нет.</p></section>`);
  refreshManagerUpdater();
 }
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b)return;const [a,...parts]=b.dataset.action.split(':');const id=decodeURIComponent(parts.join(':'));try{
@@ -161,6 +162,21 @@ document.addEventListener('click',e=>{
  field.setSelectionRange(start,start+lines[next].length);
 });
 document.addEventListener('change',async e=>{
+ if(page==='settings'&&e.target.matches('input[name=reverse_proxy]')){
+  const control=e.target,enabled=control.checked;
+  const warning=enabled
+   ?'Разрешить доступ через обратный прокси? Проверка адреса панели будет ослаблена. Панель работает без пароля. Используйте HTTPS-прокси с авторизацией и оставьте порт панели закрытым из интернета.'
+   :'Отключить доступ через обратный прокси? Чтобы снова открыть панель, используйте локальный IP-адрес роутера.';
+  if(!confirm(warning)){control.checked=!enabled;return}
+  control.disabled=true;
+  try{
+   cfg.reverse_proxy=await busy(()=>api('panel-access',{method:'PUT',body:JSON.stringify({reverse_proxy:enabled})}));
+   control.checked=cfg.reverse_proxy;
+   notice(enabled?'Доступ через обратный прокси разрешён.':'Доступ через обратный прокси отключён. Откройте панель по IP-адресу роутера.');
+  }catch{control.checked=!enabled}
+  finally{control.disabled=false}
+  return;
+ }
  const form=e.target.form;
  if(form?.id==='dns-profile-form')showProfileFields(form);
  if(form?.id==='source-form'&&e.target.name==='origin'){

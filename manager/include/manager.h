@@ -33,7 +33,7 @@ struct manager {
   time_t view_time;
   int64_t domains, wildcards, ips;
   unsigned ai_checking;
-  uint64_t ai_applied;
+  struct dns_ai_profiles ai_applied;
   uint64_t ai_checked_ms[DNS_AI_PROFILE_COUNT];
   bool ai_polled;
   char marker[DNS_MAX_NAME];
@@ -42,7 +42,7 @@ struct preview {
   J *entries, *owners, *conflicts, *assignments, *groups, *exclusions, *diff;
   struct buffer hosts;
   char hash[65];
-  uint64_t ai_profiles;
+  struct dns_ai_profiles ai_profiles;
 };
 struct response {
   int status;
@@ -101,7 +101,7 @@ void m_dns_catalog_tick(struct manager *);
 int m_dns_catalog_main(int, char **);
 int m_dns_catalog_probe_main(int, char **);
 J *m_ai_status(struct manager *);
-int m_ai_apply_ready(struct manager *, uint64_t);
+int m_ai_apply_ready(struct manager *, struct dns_ai_profiles);
 void m_ai_tick(struct manager *);
 int m_ai_scan_main(int, char **);
 time_t m_next_source_check(J *config, J *source, J *state);

@@ -237,6 +237,11 @@ const aiGroupPresets = {
   'businessaicode.mtls.googleapis.com', 'aiplatform.mtls.googleapis.com',
   'discoveryengine.mtls.googleapis.com', 'us-discoveryengine.mtls.googleapis.com',
   'eu-discoveryengine.mtls.googleapis.com', 'serviceusage.googleapis.com'
+ ]},
+ 'ai-grok': {name:'Grok', domains:[
+  'grok.com', '*.grok.com', 'grokusercontent.com', '*.grokusercontent.com',
+  'accounts.x.ai', 'accounts.spacexsi.com', 'api.x.ai', 'us.api.x.ai',
+  'app-media.x.ai', 'media.x.ai'
  ]}
 };
 function groupState(group,changes){
@@ -285,7 +290,7 @@ document.addEventListener('toggle',event=>{
  if(event.target.id==='imported-group-panel' && event.target.open)renderImportedGroups();
 },true);
 const aiPhases={
- paused:'Приостановлен', unsupported:'Добавьте домены ChatGPT, Claude или Gemini',
+ paused:'Приостановлен', unsupported:'Добавьте домены ChatGPT, Claude, Gemini или Grok',
  pending:'Ожидание проверки', checking:'Проверяем серверы', ready:'Сервер подобран',
  retry:'Проверим повторно', unavailable:'Подходящий сервер не найден'
 };
@@ -311,7 +316,7 @@ async function refreshAiGroups(){
    if(diagnostic){
     const reason={another_transport:'Другой транспорт того же поставщика',another_provider:'Замена поставщика',first_choice:'Первый подтверждённый адрес'};
     const proof={confirmed:'подтверждён',blocked:'ограничен',unknown:'неопределён',failed:'не подтверждён'};
-    const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini'};
+    const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini',grok:'Grok'};
     const lines=[
      ['Подобранный адрес',state.url],
      ['Активный маршрут',state.active_url],
@@ -357,7 +362,7 @@ function groupForm(id='', presetId=''){
  const presetNote=preset?`<p class="muted">${id?`Добавлено в список из шаблона: ${additions.length}. `:''}${skipped?`Правил в других группах: ${skipped}. `:''}Точное имя действует на один домен. Маска *.chatgpt.com охватывает поддомены.</p>`:'';
  modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="chatgpt.com&#10;*.chatgpt.com">${esc(domains.join('\n'))}</textarea></label>
   <div class="actions"><button type="button" class="small" data-deduplicate>Удалить дубли</button><span class="muted" role="status" data-duplicates></span></div>
-  ${presetNote}${toggle('ai_dns','Умный DNS-AI',g.ai_dns)}${field('dns','Отдельный DNS группы',g.dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"'+(g.ai_dns?' disabled':''))}${select('ai_transport','Транспорт DNS-AI',[['auto','Автоматически'],...Object.entries(dnsTransportNames)],g.ai_transport||'auto').replace('<select ',g.ai_dns?'<select ':'<select disabled ')}${toggle('enabled','Группа включена',g.enabled)}<p class="muted">DNS-AI автоматически подбирает один сервер для доменов ChatGPT, Claude или Gemini. Для ручного режима доступны h3://, quic://, tls:// и https://. Пустое поле использует общий DNS.</p><button class="primary">Сохранить группу</button></form>`);
+  ${presetNote}${toggle('ai_dns','Умный DNS-AI',g.ai_dns)}${field('dns','Отдельный DNS группы',g.dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"'+(g.ai_dns?' disabled':''))}${select('ai_transport','Транспорт DNS-AI',[['auto','Автоматически'],...Object.entries(dnsTransportNames)],g.ai_transport||'auto').replace('<select ',g.ai_dns?'<select ':'<select disabled ')}${toggle('enabled','Группа включена',g.enabled)}<p class="muted">DNS-AI автоматически подбирает один сервер для доменов ChatGPT, Claude, Gemini или Grok. Для ручного режима доступны h3://, quic://, tls:// и https://. Пустое поле использует общий DNS.</p><button class="primary">Сохранить группу</button></form>`);
  const form=$('#group-form'),input=form.elements.domains;
  const remove=form.querySelector('[data-deduplicate]'),status=form.querySelector('[data-duplicates]');
  function updateDuplicates(){
@@ -403,7 +408,7 @@ function renderCatalogFilters(){
   select('provider','Поставщик',[['','Все'],...providers.map(p=>[p.id,p.name])],old.provider||'')+
   select('protocol','Протокол',[['','Все'],...Object.entries(dnsTransportNames)],old.protocol||'')+
   select('health','Доступность',[['','Любая'],...Object.entries(catalogHealth)],old.health||'')+
-  select('service','Геообход',[['','Любой'],['chatgpt','ChatGPT'],['claude','Claude'],['gemini','Gemini']],old.service||'');
+  select('service','Геообход',[['','Любой'],['chatgpt','ChatGPT'],['claude','Claude'],['gemini','Gemini'],['grok','Grok']],old.service||'');
 }
 function catalogProtocol(url){
  return {'h3':'doh3','https':'doh','quic':'doq','tls':'dot'}[url.split(':')[0]];

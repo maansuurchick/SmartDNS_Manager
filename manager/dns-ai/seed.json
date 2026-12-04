@@ -132,7 +132,8 @@
           "status": "confirmed",
           "services": [
             "chatgpt",
-            "claude"
+            "claude",
+            "grok"
           ]
         }
       ]
@@ -154,7 +155,8 @@
           "status": "confirmed",
           "services": [
             "chatgpt",
-            "claude"
+            "claude",
+            "grok"
           ]
         },
         {

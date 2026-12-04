@@ -7,10 +7,36 @@
 
 #define DNS_MAX_PACKET 65535
 #define DNS_MAX_NAME 254
-#define DNS_AI_SERVICE_MASK 7U
-#define DNS_AI_PROFILE_COUNT 40U
-#define DNS_AI_STATE_LIMIT (384U << 10)
+#define DNS_AI_SERVICE_COUNT 4U
+#define DNS_AI_GROK (1U << 3)
+#define DNS_AI_SERVICE_MASK ((1U << DNS_AI_SERVICE_COUNT) - 1U)
+#define DNS_AI_LEGACY_PROFILE_COUNT 40U
+#define DNS_AI_PROFILE_COUNT (2U * DNS_AI_LEGACY_PROFILE_COUNT)
+#define DNS_AI_STATE_LIMIT (512U << 10)
 unsigned dns_ai_profile(const char *text);
+
+/* Preserve the legacy IDs written to snapshots and to the resolver state. */
+static inline unsigned dns_ai_profile_id(unsigned services, unsigned transport) {
+    return (services & (DNS_AI_GROK - 1U)) + DNS_AI_GROK * transport +
+           (services & DNS_AI_GROK ? DNS_AI_LEGACY_PROFILE_COUNT : 0U);
+}
+static inline unsigned dns_ai_services(unsigned profile) {
+    return (profile % DNS_AI_GROK) | (profile >= DNS_AI_LEGACY_PROFILE_COUNT ? DNS_AI_GROK : 0U);
+}
+static inline unsigned dns_ai_transport(unsigned profile) {
+    return profile % DNS_AI_LEGACY_PROFILE_COUNT / DNS_AI_GROK;
+}
+
+struct dns_ai_profiles { uint64_t legacy, grok; };
+static inline bool dns_ai_profiles_have(struct dns_ai_profiles profiles, unsigned id) {
+    return id < DNS_AI_PROFILE_COUNT &&
+           ((id < DNS_AI_LEGACY_PROFILE_COUNT ? profiles.legacy : profiles.grok) &
+            (UINT64_C(1) << (id % DNS_AI_LEGACY_PROFILE_COUNT)));
+}
+static inline void dns_ai_profiles_add(struct dns_ai_profiles *profiles, unsigned id) {
+    if (id < DNS_AI_LEGACY_PROFILE_COUNT) profiles->legacy |= UINT64_C(1) << id;
+    else if (id < DNS_AI_PROFILE_COUNT) profiles->grok |= UINT64_C(1) << (id - DNS_AI_LEGACY_PROFILE_COUNT);
+}
 
 struct dns_question {
     char name[DNS_MAX_NAME];
@@ -48,7 +74,7 @@ struct host_table {
     size_t meta_count;
     char *text;
     bool local_disabled;
-    uint64_t ai_profiles;
+    struct dns_ai_profiles ai_profiles;
     char *ai_routes[DNS_AI_PROFILE_COUNT];
 };
 int hosts_load(const char *path, struct host_table *out, char *error, size_t capacity);

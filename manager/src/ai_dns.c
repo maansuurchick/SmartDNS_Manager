@@ -16,8 +16,7 @@
 #define AI_MAX_CANDIDATES 128
 #define AI_CATALOG_LIMIT (48U << 10)
 #define AI_PROBE_MS 3500U
-/* Each of the three services can need both the region and the web probe. */
-#define AI_CANDIDATE_MS (3U * 2U * AI_PROBE_MS)
+#define AI_GROK_PROBE_MS 6000U
 #define AI_SCAN_SECONDS 120U
 #define AI_HEALTH_SECONDS 300
 #define AI_RETRY_SECONDS 15
@@ -53,6 +52,9 @@ static unsigned domain_profile(const char *domain) {
     {"discoveryengine.googleapis.com", 4}, {"discoveryengine.mtls.googleapis.com", 4},
     {"us-discoveryengine.googleapis.com", 4}, {"us-discoveryengine.mtls.googleapis.com", 4},
     {"eu-discoveryengine.googleapis.com", 4}, {"eu-discoveryengine.mtls.googleapis.com", 4},
+    {"grok.com", DNS_AI_GROK}, {"grokusercontent.com", DNS_AI_GROK},
+    {"accounts.x.ai", DNS_AI_GROK}, {"accounts.spacexsi.com", DNS_AI_GROK},
+    {"api.x.ai", DNS_AI_GROK}, {"app-media.x.ai", DNS_AI_GROK}, {"media.x.ai", DNS_AI_GROK},
   };
   size_t n = strlen(domain);
   for (size_t i = 0; i < sizeof(domains) / sizeof(*domains); i++) {
@@ -89,8 +91,9 @@ J *m_ai_group_profiles(J *config) {
     J *group = json_object_array_get_idx(groups, i);
     J *profile = m_get(result, m_str(group, "id"));
     int code = m_ai_transport(m_str(group, "ai_transport"));
-    if (profile && code > 0 && json_object_get_int(profile))
-      json_object_set_int(profile, json_object_get_int(profile) + code * 8);
+    unsigned services = profile ? (unsigned)json_object_get_int(profile) : 0U;
+    if (services)
+      json_object_set_int(profile, (int)dns_ai_profile_id(services, code > 0 ? (unsigned)code : 0U));
   }
   return result;
 }
@@ -127,8 +130,8 @@ bool m_ai_url(const char *url) {
 }
 
 bool m_ai_route(const char *url, unsigned profile) {
-  return profile < DNS_AI_PROFILE_COUNT && (profile & DNS_AI_SERVICE_MASK) && m_ai_url(url) &&
-         (profile < 8 || endpoint_transport(url) == profile / 8);
+  return profile < DNS_AI_PROFILE_COUNT && dns_ai_services(profile) && m_ai_url(url) &&
+         (!dns_ai_transport(profile) || endpoint_transport(url) == dns_ai_transport(profile));
 }
 
 static bool endpoint_key(const char *url, char key[352]) {
@@ -298,7 +301,18 @@ J *m_ai_catalog_status(struct manager *m, bool refresh) {
 
 
 enum evidence { AI_FAILED, AI_UNKNOWN, AI_CONFIRMED, AI_BLOCKED };
-enum check_kind { AI_TRACE, AI_WEB, AI_GOOGLE_API };
+enum check_kind { AI_TRACE, AI_WEB, AI_GOOGLE_API, AI_GROK_APP };
+static const struct {
+  const char *id, *web_host, *probe_host, *probe_path;
+  enum check_kind check;
+  unsigned probe_ms;
+} ai_services[DNS_AI_SERVICE_COUNT] = {
+    {"chatgpt", "chatgpt.com", "chatgpt.com", "/cdn-cgi/trace", AI_TRACE, AI_PROBE_MS},
+    {"claude", "claude.ai", "claude.ai", "/cdn-cgi/trace", AI_TRACE, AI_PROBE_MS},
+    {"gemini", "gemini.google.com", "generativelanguage.googleapis.com", "/v1beta/models?key=smartdns-probe",
+     AI_GOOGLE_API, AI_PROBE_MS},
+    {"grok", "grok.com", "grok.com", "/rest/app-chat/conversations", AI_GROK_APP, AI_GROK_PROBE_MS},
+};
 
 static enum evidence http_evidence(enum check_kind kind, int status,
                                    const char *body, bool challenge) {
@@ -310,6 +324,17 @@ static enum evidence http_evidence(enum check_kind kind, int status,
     if (status == 400 && strstr(body, "API_KEY_INVALID")) return AI_CONFIRMED;
     if (strstr(body, "location is not supported")) return AI_BLOCKED;
     return status == 403 && challenge ? AI_UNKNOWN : AI_FAILED;
+  }
+  if (kind == AI_GROK_APP) {
+    if ((status == 403 || status == 451) && strstr(body, "not available in your region"))
+      return AI_BLOCKED;
+    if (challenge) return AI_UNKNOWN;
+    if (status != 401) return AI_FAILED;
+    J *reply = m_json_parse(body);
+    bool expected = m_int(reply, "code") == 16 &&
+                    strstr(m_str(reply, "message"), "unauthenticated:no-credentials");
+    if (reply) json_object_put(reply);
+    return expected ? AI_CONFIRMED : AI_FAILED;
   }
   if (status != 200)
     return status == 403 && challenge ? AI_UNKNOWN : AI_FAILED;
@@ -337,8 +362,16 @@ struct ai_probe {
   uint64_t latency, first_exchange_ms, connect_ms;
   unsigned reused;
   unsigned dns_ok, errors, timeouts, tls_ok;
-  enum evidence services[3];
+  enum evidence services[DNS_AI_SERVICE_COUNT];
 };
+
+static unsigned candidate_budget(unsigned profile) {
+  unsigned budget = 0;
+  unsigned services = dns_ai_services(profile);
+  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
+    if (services & (1U << i)) budget += 2U * ai_services[i].probe_ms;
+  return budget;
+}
 
 static enum evidence probe_service(struct manager *m, const char *domain, const char *path,
                       enum check_kind kind, struct upstream *server,
@@ -416,7 +449,6 @@ static bool candidate_score(struct manager *m, const char *url, unsigned profile
                             const struct bootstrap_servers *boot, uint8_t *wire,
                             struct ai_probe *probe, const struct dns_question *sample,
                             bool current) {
-  static const char *domains[] = {"chatgpt.com", "claude.ai", "gemini.google.com"};
   struct upstream server;
   memset(probe, 0, sizeof(*probe));
   if (!m_ai_route(url, profile) || upstream_init(&server, url))
@@ -424,27 +456,25 @@ static bool candidate_score(struct manager *m, const char *url, unsigned profile
   server.public_only = true;
   server.short_idle = true;
   bool valid = true;
-  uint64_t end = dns_now_ms() + AI_CANDIDATE_MS;
-  for (unsigned i = 0; i < 3 && dns_now_ms() < end; i++) {
-    if (!(profile & (1U << i))) continue;
-    uint64_t deadline = dns_now_ms() + AI_PROBE_MS;
+  unsigned services = dns_ai_services(profile);
+  uint64_t end = dns_now_ms() + candidate_budget(profile);
+  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT && dns_now_ms() < end; i++) {
+    if (!(services & (1U << i))) continue;
+    uint64_t deadline = dns_now_ms() + ai_services[i].probe_ms;
     if (deadline > end) deadline = end;
-    enum evidence proof = i == 2 ?
-        probe_service(m, "generativelanguage.googleapis.com", "/v1beta/models?key=smartdns-probe",
-                      AI_GOOGLE_API, &server, boot, wire, deadline, probe) :
-        probe_service(m, domains[i], "/cdn-cgi/trace", AI_TRACE, &server, boot, wire,
-                      deadline, probe);
+    enum evidence proof = probe_service(m, ai_services[i].probe_host, ai_services[i].probe_path,
+                                       ai_services[i].check, &server, boot, wire, deadline, probe);
     if (proof == AI_CONFIRMED) {
-      deadline = dns_now_ms() + AI_PROBE_MS;
+      deadline = dns_now_ms() + ai_services[i].probe_ms;
       if (deadline > end) deadline = end;
-      enum evidence web = probe_service(m, domains[i], "/", AI_WEB, &server, boot, wire,
+      enum evidence web = probe_service(m, ai_services[i].web_host, "/", AI_WEB, &server, boot, wire,
                                         deadline, probe);
-      if (web != AI_CONFIRMED && !(i != 2 && web == AI_UNKNOWN)) proof = web;
+      if (web != AI_CONFIRMED && !(ai_services[i].check != AI_GOOGLE_API && web == AI_UNKNOWN)) proof = web;
     }
     probe->services[i] = proof;
   }
-  for (unsigned i = 0; i < 3; i++)
-    if ((profile & (1U << i)) && probe->services[i] != AI_CONFIRMED) valid = false;
+  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
+    if ((services & (1U << i)) && probe->services[i] != AI_CONFIRMED) valid = false;
   if (valid && sample) {
     uint8_t q[512];
     size_t n = dns_make_question(q, sample->name, sample->type, 0), length = 0;
@@ -702,7 +732,6 @@ int m_dns_catalog_main(int argc, char **argv) {
 
 static uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
                            unsigned profile, bool ok, time_t now) {
-  static const char *const services[] = {"chatgpt", "claude", "gemini"};
   static const char *const evidence[] = {"failed", "unknown", "confirmed", "blocked"};
   J *previous = m_get(history, url), *row = json_object_new_object();
   unsigned consecutive = ok ? 0 : (unsigned)m_int(previous, "consecutive") + 1U;
@@ -727,8 +756,8 @@ static uint64_t save_probe(J *history, const char *url, const struct ai_probe *p
   m_flag(row, "encrypted_dns_ok", probe->dns_ok != 0);
   m_flag(row, "service_tls_ok", probe->tls_ok != 0);
   J *proof = json_object_new_object();
-  for (unsigned i = 0; i < 3; i++)
-    if (profile & (1U << i)) m_text(proof, services[i], evidence[probe->services[i]]);
+  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
+    if (dns_ai_services(profile) & (1U << i)) m_text(proof, ai_services[i].id, evidence[probe->services[i]]);
   m_add(row, "services", proof);
   if (!previous && json_object_object_length(history) >= 8) {
     const char *oldest = NULL;
@@ -771,7 +800,7 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   bool current_ok = false;
   /* Leave time for the last candidate and for returning the new cursor to the parent. */
   uint64_t last_start = dns_now_ms() + AI_SCAN_SECONDS * 1000U -
-                        AI_CANDIDATE_MS - AI_PROBE_MS - 5000U;
+                        candidate_budget(profile) - AI_PROBE_MS - 5000U;
   if (*current.url) {
     current_ok = candidate_score(m, current.url, profile, boot, wire, &probe, sample, true);
     save_probe(history, current.url, &probe, profile, current_ok, now);
@@ -903,16 +932,16 @@ static bool normal_mode(struct manager *m) {
   return normal;
 }
 
-int m_ai_apply_ready(struct manager *m, uint64_t profiles) {
+int m_ai_apply_ready(struct manager *m, struct dns_ai_profiles profiles) {
   if (!normal_mode(m)) return 0;
-  if (profiles & 1U)
-    return m_error(m, "Добавьте в группу DNS-AI домены ChatGPT, Claude или Gemini");
+  if (dns_ai_profiles_have(profiles, 0))
+    return m_error(m, "Добавьте в группу DNS-AI домены ChatGPT, Claude, Gemini или Grok");
   J *state = read_small(m, AI_STATE);
   bool ready = true;
   for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
     char key[12];
     snprintf(key, sizeof(key), "%u", i);
-    if ((profiles & (UINT64_C(1) << i)) && !m_ai_route(m_str(m_get(state, key), "url"), i))
+    if (dns_ai_profiles_have(profiles, i) && !m_ai_route(m_str(m_get(state, key), "url"), i))
       ready = false;
   }
   if (state) json_object_put(state);
@@ -979,14 +1008,14 @@ J *m_ai_status(struct manager *m) {
 
 void m_ai_tick(struct manager *m) {
   pthread_mutex_lock(&m->lock);
-  uint64_t desired = 0;
+  struct dns_ai_profiles desired = {0};
   J *groups = m_get(m->config, "groups");
   if (m_get(m->config, "hosts_enabled") && !m_bool(m->config, "hosts_enabled")) {
     J *group_profiles = m_ai_group_profiles(m->config);
     for (size_t i = 0; i < json_object_array_length(groups); i++) {
       J *g = json_object_array_get_idx(groups, i);
       if (m_bool(g, "ai_dns") && m_bool(g, "enabled"))
-        desired |= UINT64_C(1) << m_int(group_profiles, m_str(g, "id"));
+        dns_ai_profiles_add(&desired, (unsigned)m_int(group_profiles, m_str(g, "id")));
     }
     if (group_profiles) json_object_put(group_profiles);
   }
@@ -994,19 +1023,24 @@ void m_ai_tick(struct manager *m) {
   struct stat st;
   m_path(m, snapshot, "active.hosts");
   ino_t inode = !stat(snapshot, &st) ? st.st_ino : 0;
-  if (!desired && m->ai_polled && !m->ai_applied && inode == m->ai_snapshot_inode) {
+  if (!(desired.legacy || desired.grok) && m->ai_polled && !(m->ai_applied.legacy || m->ai_applied.grok) &&
+      inode == m->ai_snapshot_inode) {
     pthread_mutex_unlock(&m->lock);
     return;
   }
   J *active = m_ipc(m, "GET", "/ai-profiles", NULL);
-  uint64_t applied = (uint64_t)m_int(active, "profiles");
+  struct dns_ai_profiles applied = {(uint64_t)m_int(active, "profiles"), (uint64_t)m_int(active, "profiles_grok")};
   if (active) {
     m->ai_polled = true;
     m->ai_applied = applied;
     m->ai_snapshot_inode = inode;
   }
-  uint64_t profiles = applied | (desired && normal_mode(m) ? desired : 0U);
-  J *state = (profiles & ~UINT64_C(1)) ? read_small(m, AI_STATE) : NULL;
+  struct dns_ai_profiles profiles = applied;
+  if ((desired.legacy || desired.grok) && normal_mode(m)) {
+    profiles.legacy |= desired.legacy;
+    profiles.grok |= desired.grok;
+  }
+  J *state = ((profiles.legacy & ~UINT64_C(1)) || profiles.grok) ? read_small(m, AI_STATE) : NULL;
   if (!json_object_is_type(state, json_type_object)) {
     if (state) json_object_put(state);
     state = NULL;
@@ -1017,11 +1051,11 @@ void m_ai_tick(struct manager *m) {
   int64_t earliest = INT64_MAX, now = time(NULL);
   bool reload = false;
   for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
-    if (!(profiles & (UINT64_C(1) << i))) continue;
+    if (!dns_ai_profiles_have(profiles, i)) continue;
     char key[12];
     snprintf(key, sizeof(key), "%u", i);
     J *row = m_get(state, key);
-    if ((applied & (UINT64_C(1) << i)) && m_ai_route(m_str(row, "url"), i) &&
+    if (dns_ai_profiles_have(applied, i) && m_ai_route(m_str(row, "url"), i) &&
         strcmp(m_str(active, key), m_str(row, "url")))
       reload = true;
     int64_t next = m_int(row, "next");
@@ -1075,7 +1109,10 @@ void m_ai_tick(struct manager *m) {
     row = NULL;
     char path[4096];
     m_path(m, path, AI_STATE);
-    if (!m_json_save(path, state) && changed && (applied & (UINT64_C(1) << due))) {
+    size_t size = 0;
+    const char *packed = json_object_to_json_string_length(state, JSON_C_TO_STRING_PLAIN, &size);
+    if (packed && size <= DNS_AI_STATE_LIMIT && !m_write(path, packed, size) &&
+        changed && dns_ai_profiles_have(applied, due)) {
       J *reply = m_ipc(m, "POST", "/reload", NULL);
       if (reply) json_object_put(reply);
     }

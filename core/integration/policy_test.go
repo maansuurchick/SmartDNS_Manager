@@ -81,6 +81,54 @@ func launchNative(t *testing.T, binary, config string) (*http.Client, func()) {
 	return nil, nil
 }
 
+func TestNativeGrokProfiles(t *testing.T) {
+	binary := nativeBinary(t)
+	dir := t.TempDir()
+	write := func(name, contents string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	hosts := write("active.hosts", "# smartdns-disable-local\n"+
+		"# smartdns-group chatgpt.com chat\n# smartdns-group-ai chat 1\n"+
+		"# smartdns-group grok.com grok\n# smartdns-group-ai grok 40\n"+
+		"# smartdns-group *.grok.com mixed\n# smartdns-group-ai mixed 79\n")
+	write("active.hosts.dns-ai.json", `{"1":{"url":"https://previous.example.net/dns-query"},`+
+		`"40":{"url":"https://grok.example.net/dns-query"},"79":{"url":"tls://mixed.example.net"}}`)
+	port, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := port.Addr().String()
+	port.Close()
+	config := write("dns.conf", fmt.Sprintf("listen %s\nhosts %s\nupstream https://192.0.2.1/dns-query\n", address, hosts))
+	control, stop := launchNative(t, binary, config)
+	defer stop()
+	r, err := control.Get("http://localhost/ai-profiles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	var state struct {
+		Legacy uint64 `json:"profiles"`
+		Grok   uint64 `json:"profiles_grok"`
+		Chat   string `json:"1"`
+		Web    string `json:"40"`
+		Mixed  string `json:"79"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&state); err != nil {
+		t.Fatal(err)
+	}
+	if r.StatusCode != 200 || state.Legacy != 1<<1 || state.Grok != (1|uint64(1)<<39) ||
+		state.Chat != "https://previous.example.net/dns-query" || state.Web != "https://grok.example.net/dns-query" ||
+		state.Mixed != "tls://mixed.example.net" {
+		t.Fatalf("legacy and Grok profiles did not load together: %+v", state)
+	}
+}
+
 func TestNativeGatewayPolicyAndNTP(t *testing.T) {
 	binary := nativeBinary(t)
 	dir := t.TempDir()

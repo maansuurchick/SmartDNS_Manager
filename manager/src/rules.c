@@ -58,7 +58,8 @@ int m_validate(struct manager *m, J *c) {
       return m_error(m, "Ожидается целое число: %s", integer_fields[i]);
   const char *boolean_fields[] = {
       "auto_update",   "auto_apply",     "check_ips",        "guard_changes",
-      "allow_special", "auto_select_ip", "query_log_enabled", "hosts_enabled"};
+      "allow_special", "auto_select_ip", "query_log_enabled", "hosts_enabled",
+      "reverse_proxy"};
   for (size_t i = 0; i < sizeof(boolean_fields) / sizeof(*boolean_fields); i++)
     if (m_get(c, boolean_fields[i]) &&
         !json_object_is_type(m_get(c, boolean_fields[i]), json_type_boolean))
@@ -758,7 +759,7 @@ int m_preview(struct manager *m, struct preview *p) {
       int failed = 0;
       if (m_bool(group, "ai_dns")) {
         unsigned profile = (unsigned)m_int(ai_profiles, id);
-        p->ai_profiles |= UINT64_C(1) << profile;
+        dns_ai_profiles_add(&p->ai_profiles, profile);
         failed = m_printf(&p->hosts, "# smartdns-group-ai %s %u\n", id, profile);
       } else if (*url)
         failed = m_printf(&p->hosts, "# smartdns-group-dns %s %s\n", id, url);

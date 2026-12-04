@@ -42,7 +42,7 @@ unsigned dns_ai_profile(const char *text) {
     unsigned profile = (unsigned)(*text++ - '0');
     if (*text >= '0' && *text <= '9' && profile)
         profile = profile * 10U + (unsigned)(*text++ - '0');
-    if (*text || profile >= DNS_AI_PROFILE_COUNT || (profile && !(profile & DNS_AI_SERVICE_MASK)))
+    if (*text || profile >= DNS_AI_PROFILE_COUNT || (profile && !dns_ai_services(profile)))
         return DNS_AI_PROFILE_COUNT;
     return profile;
 }
@@ -104,7 +104,7 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
             if (kind == 'a') {
                 unsigned profile = dns_ai_profile(value);
                 if (profile >= DNS_AI_PROFILE_COUNT) goto invalid;
-                if (profile) t.ai_profiles |= UINT64_C(1) << profile;
+                if (profile) dns_ai_profiles_add(&t.ai_profiles, profile);
             }
             if (t.meta_count >= 600003) goto invalid;
             if (t.meta_count == meta_capacity) {
