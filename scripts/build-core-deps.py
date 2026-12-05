@@ -26,7 +26,7 @@ SOURCES = {
 TARGETS = {
     "amd64": ("x86_64-linux-musl", "linux-generic64", []),
     "arm64": ("aarch64-linux-musl", "linux-generic64", []),
-    "armv7": ("arm-linux-musleabihf", "linux-generic32", ["-mcpu=generic+v7a+vfp3d16-neon-d32"]),
+    "armv7": ("arm-linux-musleabi", "linux-generic32", ["-mcpu=generic+v7a"]),
     "mipsle": ("mipsel-linux-musl", "linux-generic32", ["-mcpu=mips32", "-msoft-float"]),
     "mips": ("mips-linux-musl", "linux-generic32", ["-mcpu=mips32", "-msoft-float"]),
 }
@@ -68,7 +68,7 @@ def source(root, name):
 def build(root, architecture, jobs):
     native = architecture == "native"
     triple, openssl_target, flags = (None, "linux-x86_64", []) if native else TARGETS[architecture]
-    target = root / ("armv7-vfpv3d16" if architecture == "armv7" else architecture + "-baseline" if architecture in ('mipsle','mips') else architecture)
+    target = root / ("armv7-softfloat" if architecture == "armv7" else architecture + "-baseline" if architecture in ('mipsle','mips') else architecture)
     prefix = target / "prefix"
     target.mkdir(parents=True, exist_ok=True)
     cc = target / "cc"

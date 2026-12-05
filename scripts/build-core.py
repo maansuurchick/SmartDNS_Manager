@@ -27,7 +27,7 @@ def build(architecture, dependency_root):
     dependency_root = dependency_root or pathlib.Path.home() / "smartdns-c11-build"
     subprocess.run([sys.executable, str(ROOT / "scripts/build-core-deps.py"),
                     "--root", str(dependency_root), "--arch", architecture], check=True)
-    target = dependency_root / ("armv7-vfpv3d16" if architecture == "armv7" else architecture + "-baseline" if architecture in ('mipsle','mips') else architecture)
+    target = dependency_root / ("armv7-softfloat" if architecture == "armv7" else architecture + "-baseline" if architecture in ('mipsle','mips') else architecture)
     prefix = target / "prefix"
     output = ROOT / "work/build" / architecture
     build_dir = output / "cmake"
