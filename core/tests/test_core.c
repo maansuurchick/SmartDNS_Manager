@@ -29,6 +29,8 @@ int main(void) {
     assert(file);
     fputs("# smartdns-owner dual.test subscription\n"
           "# smartdns-group dual.test auto:001\n"
+          "# smartdns-group *.test zone\n"
+          "# smartdns-group-dns zone tls://dns.example\n"
           "# smartdns-exclude allowed.deep.test\n"
           "# smartdns-exclude *.except.deep.test\n"
           "1.1.1.1 dual.test\n2606:4700:4700::1111 dual.test\n"
@@ -38,6 +40,10 @@ int main(void) {
     char error[256] = {0};
     assert(hosts_load(path, &table, error, sizeof(error)) == 0);
     assert(!strcmp(hosts_metadata(&table, "dual.test", 'o'), "subscription"));
+    const char *group = NULL;
+    assert(!strcmp(hosts_route(&table, "site.test", &group), "tls://dns.example"));
+    assert(!strcmp(group, "zone"));
+    assert(!hosts_route(&table, "test", &group));
     const struct { const char *name; uint16_t type; int handled; unsigned answers; } cases[] = {
         {"dual.test", 1, 1, 1}, {"dual.test", 28, 1, 1}, {"dual.test", 65, 1, 0},
         {"one.deep.test", 1, 1, 1}, {"deep.test", 1, 1, 1},

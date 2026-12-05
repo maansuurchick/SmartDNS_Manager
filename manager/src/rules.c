@@ -199,7 +199,7 @@ int m_validate(struct manager *m, J *c) {
     json_object_object_foreach(assign, k, v) {
       char domain[256];
       snprintf(domain, sizeof(domain), "%s", k);
-      if (!m_domain(domain) || strcmp(domain, k) ||
+      if (!m_group_domain(domain) || strcmp(domain, k) ||
           !json_object_is_type(v, json_type_string) ||
           !m_get(seen, json_object_get_string(v))) {
         json_object_put(seen);

@@ -345,7 +345,8 @@ function groupDomainList(text){
  const unique=new Map();
  let duplicates=0;
  for(const entry of text.match(/\S+/g)||[]){
-  const key=entry.toLowerCase().replace(/\.$/,'');
+  const domain=entry.toLowerCase().replace(/\.$/,'');
+  const key=domain.startsWith('.')?'*'+domain:domain;
   if(unique.has(key))duplicates++;
   else unique.set(key,entry);
  }
@@ -360,7 +361,7 @@ function groupForm(id='', presetId=''){
  const skipped=(preset?.domains||[]).filter(domain=>Object.hasOwn(assignments,domain)&&assignments[domain]!==id).length;
  const domains=[...existing,...additions];
  const presetNote=preset?`<p class="muted">${id?`Добавлено в список из шаблона: ${additions.length}. `:''}${skipped?`Правил в других группах: ${skipped}. `:''}Точное имя действует на один домен. Маска *.chatgpt.com охватывает поддомены.</p>`:'';
- modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="chatgpt.com&#10;*.chatgpt.com">${esc(domains.join('\n'))}</textarea></label>
+ modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="example.com&#10;*.example.com&#10;.ru">${esc(domains.join('\n'))}</textarea><span class="muted">Для всей зоны используйте .ru или *.ru. Точный домен и более длинная маска имеют приоритет.</span></label>
   <div class="actions"><button type="button" class="small" data-deduplicate>Удалить дубли</button><span class="muted" role="status" data-duplicates></span></div>
   ${presetNote}${toggle('ai_dns','Умный DNS-AI',g.ai_dns)}${field('dns','Отдельный DNS группы',g.dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"'+(g.ai_dns?' disabled':''))}${select('ai_transport','Транспорт DNS-AI',[['auto','Автоматически'],...Object.entries(dnsTransportNames)],g.ai_transport||'auto').replace('<select ',g.ai_dns?'<select ':'<select disabled ')}${toggle('enabled','Группа включена',g.enabled)}<p class="muted">DNS-AI автоматически подбирает один сервер для доменов ChatGPT, Claude, Gemini или Grok. Для ручного режима доступны h3://, quic://, tls:// и https://. Пустое поле использует общий DNS.</p><button class="primary">Сохранить группу</button></form>`);
  const form=$('#group-form'),input=form.elements.domains;

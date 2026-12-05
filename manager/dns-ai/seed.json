@@ -25,10 +25,7 @@
         {
           "protocol": "doh",
           "url": "https://router.comss.one/dns-query",
-          "status": "confirmed",
-          "services": [
-            "gemini"
-          ]
+          "status": "experimental"
         }
       ]
     },
@@ -107,7 +104,27 @@
         {
           "protocol": "doh",
           "url": "https://dns.astracat.ru/dns-query",
-          "status": "experimental"
+          "status": "unavailable"
+        }
+      ]
+    },
+    {
+      "id": "pereval",
+      "name": "Перевал",
+      "website": "https://pereval.top/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://free.pereval.top/dns-query",
+          "status": "experimental",
+          "services": [
+            "chatgpt",
+            "claude",
+            "gemini",
+            "grok"
+          ],
+          "local_transport_ok": true
         }
       ]
     },

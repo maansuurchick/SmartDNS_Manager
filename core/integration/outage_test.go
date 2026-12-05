@@ -28,6 +28,14 @@ func TestProfileOutageRecovery(t *testing.T) {
 	releaseGroup := make(chan struct{})
 	var groupRecovery atomic.Bool
 	var requests [3]atomic.Int64
+	servfail := map[string][]uint16{
+		"opaque.ordinary.test.":  nil,
+		"bogus.ordinary.test.":   {dns.ExtendedErrorCodeDNSBogus},
+		"expired.ordinary.test.": {dns.ExtendedErrorCodeSignatureExpired},
+		"missing.ordinary.test.": {dns.ExtendedErrorCodeRRSIGsMissing},
+		"mixed.ordinary.test.":   {dns.ExtendedErrorCodeNetworkError, dns.ExtendedErrorCodeDNSBogus},
+		"network.ordinary.test.": {dns.ExtendedErrorCodeNetworkError},
+	}
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wire, _ := io.ReadAll(r.Body)
 		q := new(dns.Msg)
@@ -77,6 +85,18 @@ func TestProfileOutageRecovery(t *testing.T) {
 		reply := new(dns.Msg).SetReply(q)
 		reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name,
 			Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
+		name := q.Question[0].Name
+		if codes, found := servfail[name]; found && (i == 0 || (i == 1 && name == "network.ordinary.test.")) {
+			reply.SetRcode(q, dns.RcodeServerFailure)
+			reply.Answer = nil
+			if edns := q.IsEdns0(); edns != nil && len(codes) != 0 {
+				reply.SetEdns0(edns.UDPSize(), edns.Do())
+				opt := reply.IsEdns0()
+				for _, code := range codes {
+					opt.Option = append(opt.Option, &dns.EDNS0_EDE{InfoCode: code})
+				}
+			}
+		}
 		switch q.Question[0].Name {
 		case "denied.chat.test.", "denied.ordinary.test.":
 			reply.SetRcode(q, dns.RcodeRefused)
@@ -127,6 +147,40 @@ func TestProfileOutageRecovery(t *testing.T) {
 		beforeReplies[0] + 1, beforeReplies[1] + 1, beforeReplies[2] + 1,
 	} {
 		t.Fatalf("ordinary failover: rcode=%d, exchanges %v -> %v", got, beforeReplies, counts())
+	}
+	for _, tc := range []struct {
+		name      string
+		edns, cd  bool
+		rcode     int
+		exchanges [3]int64
+	}{
+		{"opaque.ordinary.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
+		{"bogus.ordinary.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
+		{"expired.ordinary.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
+		{"missing.ordinary.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
+		{"mixed.ordinary.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
+		{"network.ordinary.test.", true, false, dns.RcodeSuccess, [3]int64{1, 1, 1}},
+		{"opaque.ordinary.test.", false, true, dns.RcodeSuccess, [3]int64{1, 1, 0}},
+	} {
+		before := counts()
+		client := &dns.Client{Timeout: 3 * time.Second}
+		for i := 0; i < 2; i++ {
+			query := new(dns.Msg).SetQuestion(tc.name, dns.TypeA)
+			query.CheckingDisabled = tc.cd
+			if tc.edns {
+				query.SetEdns0(1232, true)
+			}
+			reply, _, err := client.Exchange(query, address)
+			if err != nil || reply.Rcode != tc.rcode || (len(reply.Answer) != 0) != (tc.rcode == dns.RcodeSuccess) {
+				t.Fatalf("%s CD=%t: expected rcode %d, got %v (%v)", tc.name, tc.cd, tc.rcode, reply, err)
+			}
+		}
+		after := counts()
+		for i, want := range tc.exchanges {
+			if after[i]-before[i] != want {
+				t.Fatalf("%s CD=%t: exchanges %v -> %v, want %v", tc.name, tc.cd, before, after, tc.exchanges)
+			}
+		}
 	}
 	beforeOutage := counts()
 	offline.Store(true)

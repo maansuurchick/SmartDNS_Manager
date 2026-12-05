@@ -1,6 +1,7 @@
 https://router.comss.one/dns-query
 https://cf.dns-ai.ru/dns-query
 https://eu.geohide.ru/dns-query
+https://free.pereval.top/dns-query
 https://dns.magicdns.ru/dns-query
 https://api.magicinfo.art/dns-query
 https://dns.dagami.ru/dns-query

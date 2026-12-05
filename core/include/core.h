@@ -55,6 +55,7 @@ size_t dns_make_question(uint8_t packet[512], const char *name, uint16_t type, u
 int dns_age(uint8_t *packet, size_t length, uint32_t age, uint32_t *ttl);
 int dns_validate(const uint8_t *packet,size_t length);
 size_t dns_udp_limit(const uint8_t *packet,size_t length);
+bool dns_temporary_error(const uint8_t *packet, size_t length);
 bool dns_service_marker(const char *name);
 bool dns_public_address(const char *address);
 

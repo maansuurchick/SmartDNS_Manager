@@ -211,8 +211,20 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   routing=copy.deepcopy(request(base,'/api/config'))
   routing['groups'].append({'id':'dedicated','name':'Dedicated','enabled':True,'dns':'https://127.0.0.1:8/dns-query'})
   routing['rule_groups']['manual.test']='dedicated'
+  routing['groups'].extend([
+   {'id':'zone','name':'Zone','enabled':True,'dns':'https://127.0.0.1:6/dns-query'},
+   {'id':'subzone','name':'Subzone','enabled':True,'dns':'https://127.0.0.1:7/dns-query'},
+  ])
+  routing['rule_groups'].update({'*.test':'zone','*.invalid':'zone','*.deep.test':'subzone'})
   invalid=copy.deepcopy(routing)
   invalid['groups'][-1]['dns']='udp://127.0.0.1'
+  request(base,'/api/config','PUT',invalid,expected=400)
+  for pattern in ('*', '*.', '*..test', 'test'):
+   invalid=copy.deepcopy(routing)
+   invalid['rule_groups'][pattern]='zone'
+   request(base,'/api/config','PUT',invalid,expected=400)
+  invalid=copy.deepcopy(routing)
+  invalid['manual']['*.test']=['1.1.1.1']
   request(base,'/api/config','PUT',invalid,expected=400)
   for hosts_enabled in (False,True):
    routing['hosts_enabled']=hosts_enabled
@@ -231,6 +243,15 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    else:
     assert trace['path']=='group' and trace['rcode']=='SERVFAIL' and trace['group']=='dedicated',trace
     assert trace['upstream']=='https://127.0.0.1:8/dns-query',trace
+   for domain,group in (
+    ('site.test','zone'),('a.b.site.test','zone'),('deep.test','zone'),
+    ('site.deep.test','subzone'),('site.invalid','zone'),('site.nottest',None),
+   ):
+    trace=request(base,'/api/explain','POST',{'domain':domain,'type':'A'})
+    if not hosts_enabled and group:
+     assert trace['path']=='group' and trace['group']==group,trace
+    else:
+     assert trace['path']!='group',trace
   backups=request(base,'/api/backups');assert backups
   snapshot=request(base,'/api/action','POST',{'action':'backup'})
   assert snapshot['config']['query_log_enabled'] is True,snapshot['config']['query_log_enabled']

@@ -141,6 +141,45 @@ size_t dns_udp_limit(const uint8_t *packet,size_t length) {
     return 512;
 }
 
+/* A bare SERVFAIL can be a DNSSEC rejection. Only an explicit temporary
+ * error from the upstream allows retrying it on another resolver. */
+bool dns_temporary_error(const uint8_t *packet, size_t length) {
+    struct dns_question question;
+    if (dns_question(packet, length, &question) || !dns_u16(packet+10)) return false;
+    size_t pos = question.end;
+    unsigned preceding = dns_u16(packet+6) + dns_u16(packet+8);
+    unsigned count = preceding + dns_u16(packet+10);
+    bool opt_seen = false, temporary = false;
+    for (unsigned i = 0; i < count; i++) {
+        size_t owner = pos;
+        if (dns_name(packet, length, &pos, NULL) || pos + 10 > length) return false;
+        uint16_t type = dns_u16(packet+pos), size = dns_u16(packet+pos+8);
+        size_t end = pos+10+size;
+        if (end > length) return false;
+        if (type == 41) {
+            if (i < preceding || opt_seen || packet[owner] || dns_u16(packet+pos+4))
+                return false;
+            opt_seen = true;
+            for (size_t option = pos+10; option < end;) {
+                if (end-option < 4) return false;
+                uint16_t code = dns_u16(packet+option), option_length = dns_u16(packet+option+2);
+                option += 4;
+                if (option_length > end-option) return false;
+                if (code == 15) {
+                    if (option_length < 2) return false;
+                    unsigned info = dns_u16(packet+option);
+                    /* Not Ready, No Reachable Authority, Network Error. */
+                    if (info != 14 && info != 22 && info != 23) return false;
+                    temporary = true;
+                }
+                option += option_length;
+            }
+        }
+        pos = end;
+    }
+    return pos == length && temporary;
+}
+
 bool dns_public_address(const char *s) {
   static const struct {
     const char *ip;

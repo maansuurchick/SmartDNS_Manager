@@ -470,7 +470,7 @@ static int idn_label(const uint32_t *cp, size_t count, char out[64]) {
   out[used] = 0;
   return (int)used;
 }
-bool m_domain(char *s) {
+static bool normalize_domain(char *s, bool allow_zone_mask) {
   size_t length = strlen(s);
   if (!length || length > 253)
     return false;
@@ -518,7 +518,7 @@ bool m_domain(char *s) {
     memcpy(output + used, label, (size_t)n);
     used += (size_t)n;
   }
-  if (labels < 2 || used > 253)
+  if (labels < (wild && allow_zone_mask ? 1U : 2U) || used > 253)
     return false;
   output[used] = 0;
   uint8_t ip[16];
@@ -528,6 +528,8 @@ bool m_domain(char *s) {
   strcpy(s, output);
   return true;
 }
+bool m_domain(char *s) { return normalize_domain(s, false); }
+bool m_group_domain(char *s) { return normalize_domain(s, true); }
 bool m_public(const char *s) { return dns_public_address(s); }
 bool m_contains(J *a, const char *s) {
   if (!a || !s || !json_object_is_type(a, json_type_array))

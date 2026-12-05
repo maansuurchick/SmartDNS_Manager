@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <openssl/rand.h>
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
@@ -240,6 +241,9 @@ static int ssl_wait(SSL *ssl, int result, uint64_t deadline) {
 static int tls_connect(struct upstream *s, const char *ip, uint64_t deadline) {
     s->fd = open_numeric(ip,s->port,SOCK_STREAM,deadline);
     if (s->fd<0) return -1;
+    /* DoH headers and DoT length prefixes are sent before the DNS payload. */
+    const int no_delay = 1;
+    setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay));
     SSL_CTX *context = transport_tls_context();
     s->tls = context ? SSL_new(context) : NULL;
     if (!s->tls || !SSL_set_fd(s->tls,s->fd)) return -1;

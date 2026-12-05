@@ -478,6 +478,11 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
             pthread_mutex_unlock(&health_lock);
         }
         c->last_upstream=servers[i].url;
+        /* Preserve the original rejection unless the client opted out of
+         * validation or the resolver reported a temporary cause. */
+        if (result==UPSTREAM_DNS_ERROR && (dns_u16(answer+2)&15)==2 &&
+            !(dns_u16(query+2)&0x0010) && !dns_temporary_error(answer,*length))
+            return 0;
         if (!result) break;
     }
     return result;
