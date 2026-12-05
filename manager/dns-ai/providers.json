@@ -134,7 +134,8 @@
             "gemini",
             "grok"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
