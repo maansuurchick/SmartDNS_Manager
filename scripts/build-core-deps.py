@@ -26,7 +26,7 @@ SOURCES = {
 TARGETS = {
     "amd64": ("x86_64-linux-musl", "linux-generic64", []),
     "arm64": ("aarch64-linux-musl", "linux-generic64", []),
-    "armv7": ("arm-linux-musleabi", "linux-generic32", ["-mcpu=generic+v7a"]),
+    "armv7": ("arm-linux-musleabi", "linux-generic32", ["-mcpu=cortex_a9-vfp3d16-neon"]),
     "mipsle": ("mipsel-linux-musl", "linux-generic32", ["-mcpu=mips32", "-msoft-float"]),
     "mips": ("mips-linux-musl", "linux-generic32", ["-mcpu=mips32", "-msoft-float"]),
 }

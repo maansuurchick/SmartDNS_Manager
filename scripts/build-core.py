@@ -39,7 +39,7 @@ def build(architecture, dependency_root):
         "-DCMAKE_TOOLCHAIN_FILE=" + str(target / "toolchain.cmake"),
         "-DCMAKE_BUILD_TYPE=MinSizeRel", "-DOPENSSL_ROOT_DIR=" + str(prefix),
         "-DOPENSSL_USE_STATIC_LIBS=TRUE", "-DCMAKE_C_FLAGS=-Os -ffunction-sections -fdata-sections",
-        "-DCMAKE_EXE_LINKER_FLAGS=-static -Wl,--gc-sections -s",
+        "-DCMAKE_EXE_LINKER_FLAGS=-static -latomic -Wl,--gc-sections -s",
     ], env=env, check=True)
     subprocess.run(["cmake", "--build", str(build_dir), "-j", "8"], env=env, check=True)
     binary = output / "smartdns-core"
