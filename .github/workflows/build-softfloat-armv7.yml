@@ -37,6 +37,13 @@ jobs:
           echo "=== ngtcp2/nghttp3/json-c logs ==="
           for f in ngtcp2-config ngtcp2-build nghttp3-config nghttp3-build json-c-config json-c-build; do echo "--- \$f ---"; tail -20 /tmp/sdm-build/armv7-softfloat/\$f.log 2>/dev/null || true; done
 
+      - name: UPX compress binary
+        run: |
+          curl -sL -o /tmp/upx.tar.xz https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-amd64_linux.tar.xz
+          tar xf /tmp/upx.tar.xz -C /tmp
+          /tmp/upx-4.2.4-amd64_linux/upx --best --lzma work/build/armv7/smartdns-core
+          ls -la work/build/armv7/smartdns-core
+
       - name: Assemble openwrt-armv7 tarball
         run: |
           python3 - <<'PY'
