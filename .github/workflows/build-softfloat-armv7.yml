@@ -30,8 +30,10 @@ jobs:
         run: |
           echo "=== openssl-config.log ==="
           tail -30 /tmp/sdm-build/armv7-softfloat/openssl-config.log 2>/dev/null || true
-          echo "=== openssl-build.log ==="
-          tail -60 /tmp/sdm-build/armv7-softfloat/openssl-build.log 2>/dev/null || true
+          echo "=== openssl-build.log (errors) ==="
+          grep -n -iE 'error|fatal|undefined|no such|invalid|unrecognized' /tmp/sdm-build/armv7-softfloat/openssl-build.log 2>/dev/null | head -40 || true
+          echo "=== openssl-build.log (tail) ==="
+          tail -40 /tmp/sdm-build/armv7-softfloat/openssl-build.log 2>/dev/null || true
           echo "=== ngtcp2/nghttp3/json-c logs ==="
           for f in ngtcp2-config ngtcp2-build nghttp3-config nghttp3-build json-c-config json-c-build; do echo "--- \$f ---"; tail -20 /tmp/sdm-build/armv7-softfloat/\$f.log 2>/dev/null || true; done
 
